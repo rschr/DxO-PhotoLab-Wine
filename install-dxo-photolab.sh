@@ -2,7 +2,8 @@
 # install-dxo-photolab.sh — installs DxO PhotoLab under Wine on Ubuntu or Linux Mint, from scratch.
 #
 # Upstream tested: Ubuntu 26.04, NVIDIA RTX 5070 Ti, Wine Staging 11.19, PhotoLab 9.13.1.
-# PhotoLab 10 and Linux Mint 27 are experimental. README.md explains every step.
+# This fork tested: Linux Mint 27, RTX 4060 Laptop GPU (hybrid with AMD), PhotoLab 10.4.
+# README.md explains every step.
 #
 # The script resumes where it stopped: each finished step is marked in
 # <prefix>/.dxo-install/. Use --redo to run steps again.
@@ -148,6 +149,10 @@ step_system() {
     v="${WINE_VERSION}~${codename}-1"
     log "▶ system (sudo): WineHQ repository, winbind and tools (Ubuntu base: $codename)"
     sudo -v
+    # apt-get with no terminal: input from /dev/null means sudo allocates no pseudo-terminal, and
+    # apt can't get stopped by job control (SIGTTOU) at the end of a run, as happened under Mint's
+    # apt wrapper. Not "apt": that's Mint's wrapper, and apt has no stable CLI.
+    local apt=(sudo DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get -y -o Dpkg::Progress-Fancy=0)
     # WineHQ repository, unless one is already configured (two entries with different
     # Signed-By keys would make apt refuse to work)
     if grep -rqs 'dl.winehq.org' /etc/apt/sources.list /etc/apt/sources.list.d/; then
@@ -159,25 +164,24 @@ step_system() {
             "https://dl.winehq.org/wine-builds/ubuntu/dists/$codename/winehq-$codename.sources"
     fi
     sudo dpkg --add-architecture i386
-    sudo apt update
-    if [[ $USE_SYSTEM_WINE -eq 1 ]] || ! winehq_installed; then
-        for p in wine wine64; do
-            if grep -q '^ii' <<< "$(dpkg -l "$p" 2>/dev/null || true)"; then
-                log "  removing the distribution's '$p' package (replaced by WineHQ)"
-                sudo apt remove -y "$p"
-            fi
-        done
-    fi
+    "${apt[@]}" update </dev/null
+    # The distribution's wine/wine64 are removed in the same transaction that installs WineHQ's:
+    # removed on their own, apt replaces them with any package providing "wine" (e.g. for
+    # winetricks), which pulled in winehq-devel.
+    local swap=() p
+    for p in wine wine64; do
+        grep -q '^ii' <<< "$(dpkg -l "$p" 2>/dev/null || true)" && swap+=("$p-")
+    done
     if [[ $USE_SYSTEM_WINE -eq 1 ]]; then
-        sudo apt install -y --install-recommends "winehq-staging=$v" "wine-staging=$v"
+        "${apt[@]}" install --install-recommends "winehq-staging=$v" "wine-staging=$v" "${swap[@]}" </dev/null
         sudo apt-mark hold winehq-staging wine-staging
     elif ! winehq_installed; then
         # the private Wine copy uses the system's libraries: a current WineHQ Staging pulls them in
         log "  no WineHQ Wine installed: installing the current winehq-staging for its dependencies"
-        sudo apt install -y --install-recommends winehq-staging
+        "${apt[@]}" install --install-recommends winehq-staging "${swap[@]}" </dev/null
     fi
     # winbind: ntlm_auth, needed for PhotoLab to talk to its export engine (WCF)
-    sudo apt install -y winbind cabextract 7zip zstd unzip curl binutils python3-venv
+    "${apt[@]}" install winbind cabextract 7zip zstd unzip curl binutils python3-venv </dev/null
 }
 
 install_local_wine() {
@@ -194,10 +198,17 @@ install_local_wine() {
     log "▶ private Wine Staging $v -> $WINE_DIR"
     d="$WORK/wine-$v"
     rm -rf "$d"; mkdir -p "$d/root"
-    (cd "$d" && apt-get download "wine-staging-amd64=$v" "wine-staging=$v") \
-        || die "can't download Wine Staging $v (WineHQ repository missing, or apt update needed? run without --skip-system)"
-    (cd "$d" && apt-get download "wine-staging-i386:i386=$v") \
-        || warn "wine-staging-i386 $v not downloadable (i386 architecture not enabled?): continuing without it"
+    # Ubuntu 26.04 has a single wine-staging package; older releases split it into -amd64/-i386
+    local pkgs=() p
+    for p in wine-staging wine-staging-amd64 wine-staging-i386:i386; do
+        # --print-uris fails unless this exact version exists as a real package (apt-cache show
+        # also succeeds for names only provided by another package)
+        apt-get download --print-uris "$p=$v" </dev/null >/dev/null 2>&1 && pkgs+=("$p=$v")
+    done
+    [[ ${#pkgs[@]} -gt 0 ]] \
+        || die "Wine Staging $v not in the package lists (WineHQ repository missing or no longer offering $v? see: apt policy wine-staging)"
+    log "  downloading ${pkgs[*]}"
+    (cd "$d" && apt-get download "${pkgs[@]}" </dev/null) || die "can't download ${pkgs[*]}"
     local deb
     for deb in "$d"/*.deb; do dpkg-deb -x "$deb" "$d/root"; done
     [[ -x "$d/root/opt/wine-staging/bin/wine" ]] || die "unexpected package layout: no opt/wine-staging/bin/wine in $d/root"
@@ -301,7 +312,7 @@ step_photolab() {
     local ver
     ver=$(photolab_version)
     log "  installed: $(basename "$(appdir)") $ver"
-    [[ "$ver" == 9.* ]] || warn "PhotoLab $ver: upstream only tested 9.13.1, the following patches may not fit"
+    [[ "$ver" == 9.* || "$ver" == 10.* ]] || warn "PhotoLab $ver: only 9.13.1 and 10.4 were tested, the following patches may not fit"
 }
 
 step_webview2() {

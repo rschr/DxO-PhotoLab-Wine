@@ -3,7 +3,7 @@
 `install-dxo-photolab.sh` installs DxO PhotoLab under Wine on Ubuntu or Linux Mint, with all the fixes it needs.
 
 > **Tested upstream:** Ubuntu 26.04 LTS, NVIDIA GeForce RTX 5070 Ti (driver 580), Wine Staging 11.19, DxO PhotoLab 9.13.1.
-> **Experimental:** PhotoLab 10 and Linux Mint 27.
+> **Tested in this fork:** Linux Mint 27, Lenovo laptop with AMD Radeon 780M and NVIDIA GeForce RTX 4060 Laptop GPU, private Wine Staging 11.19, DxO PhotoLab 10.4.
 
 This is a fork of [Furlot/Dxo-Photolab-Wine](https://github.com/Furlot/Dxo-Photolab-Wine) with the fixes from [chawkinsuf/Dxo-Photolab-Wine](https://github.com/chawkinsuf/Dxo-Photolab-Wine) (`concrt140`, Kerberos, menu icon). Changes in this fork:
 
@@ -15,7 +15,7 @@ This is a fork of [Furlot/Dxo-Photolab-Wine](https://github.com/Furlot/Dxo-Photo
 
 PhotoLab isn't supported by DxO under Linux. Don't report problems with this setup to DxO.
 
-## What works (PhotoLab 9, upstream)
+## What works
 
 | Feature | State |
 |---|---|
@@ -24,6 +24,26 @@ PhotoLab isn't supported by DxO under Linux. Don't report problems with this set
 | AI acceleration on the GPU (ONNX Runtime + DirectML) and OpenCL | ✅ |
 | What's-new popup (WebView2) | ✅ |
 | "The current device's ICC profile is invalid" at start | ⚠️ harmless: click OK (PhotoLab uses sRGB) |
+| PhotoLab 10.4: AI masks, DeepPRIME 3 and XD3 on the GPU | ✅ (see [Speed](#speed) and [Laptops with two GPUs](#laptops-with-two-gpus)) |
+
+### Speed
+
+Measured with PhotoLab 10.4 on an RTX 4060 Laptop GPU, same files and settings, power modes not compared:
+
+| Export | Wine | Windows |
+|---|---|---|
+| 16 MP ORF, DeepPRIME 3 | 12 s | 10 s |
+| High-resolution ARW, DeepPRIME XD3 | 41 s | 20 s |
+
+DeepPRIME 3 runs at almost native speed. DeepPRIME XD3 takes about twice as long, although the GPU is fully busy, probably because vkd3d-proton translates some of the operations its heavier network uses less efficiently than native DirectML drivers.
+
+### Laptops with two GPUs
+
+PhotoLab lists the GPU as **"ATI Radeon HD 5600 Series"**. That's the placeholder name Wine's OpenGL layer gives a GPU it doesn't recognise: OpenGL runs on the integrated GPU (here an AMD Radeon 780M), and PhotoLab takes its list of GPUs from that layer. The AI computation itself runs through Vulkan, which the launcher limits to the NVIDIA card, so select that entry: `nvidia-smi dmon -s u` shows the NVIDIA card at full load during exports. Routing OpenGL to the NVIDIA card as well (PRIME render offload) might fix the name, but hasn't been tested.
+
+### Known problem
+
+Once, after two exports, the processing engine stopped answering: the next image stayed on "Full preview in progress", and PhotoLab hung on exit. Ending Wine and starting PhotoLab again fixed it. If it happens again, the end of `DopCor.txt` (see [Troubleshooting](#troubleshooting)) shows where it stopped.
 
 ## Requirements
 
@@ -60,7 +80,13 @@ PhotoLab needs **Wine Staging 11.19** from the official WineHQ repository. The d
 
 **`--system-wine`:** installs `winehq-staging=11.19` system-wide, as upstream did, and holds it with `apt-mark hold`.
 
-Running the private copy from another folder than `/opt/wine-staging` hasn't been tested yet. If the script stops with "private Wine doesn't run", use `--system-wine`.
+The private copy runs fine from its own folder. If the script ever stops with "private Wine doesn't run", use `--system-wine`.
+
+Notes on WineHQ's packages:
+- For Ubuntu 26.04, WineHQ ships Wine as a single `wine-staging` package (older releases split it into `wine-staging-amd64` and `wine-staging-i386`). The script downloads whichever exist.
+- WineHQ keeps older versions in its repository (11.19 was still there with 12.0 in release candidates). Check with `apt policy wine-staging | grep 11.19`.
+- A Linux Mint upgrade can replace WineHQ's Wine with the distribution's. The system step then installs WineHQ's again, removing the distribution's `wine` and `wine64` in the same transaction, so apt can't pull in another WineHQ branch for `winetricks`.
+- The system step uses `apt-get` with input from `/dev/null`. With Mint's `apt` wrapper and a terminal, apt was stopped by job control at the end of each run and hung until it received `SIGCONT`.
 
 To set up the WineHQ repository by hand (`resolute` is Ubuntu 26.04's codename; on Mint, use `UBUNTU_CODENAME` from `/etc/os-release`):
 
@@ -182,3 +208,9 @@ rm -f ~/.local/bin/dxo-photolab ~/.local/share/applications/dxo-photolab.desktop
     ~/.local/share/icons/hicolor/256x256/apps/dxo-photolab.png
 # optional, with --system-wine: sudo apt-mark unhold winehq-staging wine-staging
 ```
+
+## About this fork
+
+The changes in this fork were made with the help of an AI assistant (Claude, by Anthropic)
+and reviewed and tested by me on the setup listed above. Read the script before running it,
+as you would with any script that uses sudo.
