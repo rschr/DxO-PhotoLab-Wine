@@ -1,175 +1,184 @@
-# DxO PhotoLab 9 sous Linux (Wine)
+# DxO PhotoLab on Linux (Wine)
 
-`install-dxo-photolab.sh` installe DxO PhotoLab 9 sous Wine sur une Ubuntu vierge, avec toutes les corrections nécessaires.
+`install-dxo-photolab.sh` installs DxO PhotoLab under Wine on Ubuntu or Linux Mint, with all the fixes it needs.
 
-> **Configuration testée** : Ubuntu 26.04 LTS, NVIDIA GeForce RTX 5070 Ti (pilote 580), Wine Staging 11.19, DxO PhotoLab 9.13.1.
+> **Tested upstream:** Ubuntu 26.04 LTS, NVIDIA GeForce RTX 5070 Ti (driver 580), Wine Staging 11.19, DxO PhotoLab 9.13.1.
+> **Experimental:** PhotoLab 10 and Linux Mint 27.
 
-## Ce qui fonctionne
+This is a fork of [Furlot/Dxo-Photolab-Wine](https://github.com/Furlot/Dxo-Photolab-Wine) with the fixes from [chawkinsuf/Dxo-Photolab-Wine](https://github.com/chawkinsuf/Dxo-Photolab-Wine) (`concrt140`, Kerberos, menu icon). Changes in this fork:
 
-| Fonction | État |
+- Linux Mint support: the WineHQ repository is chosen by `UBUNTU_CODENAME`, and an existing WineHQ repository is reused.
+- A private copy of Wine Staging 11.19 by default (see below), so the system Wine can be updated.
+- PhotoLab 10: names follow the installed version, the installer edit tolerates changed MSI actions, and missing files stop the script with a clear message.
+- The UI language follows the desktop locale (`de-DE`, `fr-FR`, `es-ES`, `it-IT`, `ja-JP`, otherwise `en-US`).
+- English comments, messages and documentation.
+
+PhotoLab isn't supported by DxO under Linux. Don't report problems with this setup to DxO.
+
+## What works (PhotoLab 9, upstream)
+
+| Feature | State |
 |---|---|
-| Installation, démarrage, interface en français | ✅ |
-| Affichage, correction et export des RAW | ✅ |
-| Accélération IA sur la carte graphique (ONNX Runtime + DirectML) et OpenCL | ✅ |
-| Popup de nouveautés (WebView2) | ✅ |
-| Message « The current device's ICC profile is invalid » au démarrage | ⚠️ sans conséquence : cliquer sur OK (PhotoLab utilise le sRGB) |
+| Installation, start, user interface | ✅ |
+| Displaying, editing and exporting RAW files | ✅ |
+| AI acceleration on the GPU (ONNX Runtime + DirectML) and OpenCL | ✅ |
+| What's-new popup (WebView2) | ✅ |
+| "The current device's ICC profile is invalid" at start | ⚠️ harmless: click OK (PhotoLab uses sRGB) |
 
-## Prérequis
+## Requirements
 
-- Ubuntu 26.04 et un compte avec `sudo`.
-- Une carte graphique avec un pilote Vulkan fonctionnel. Seule une carte NVIDIA avec le pilote propriétaire a été testée.
-- L'installeur `DxO_PhotoLab9_Setup.exe`, téléchargé depuis le site de DxO.
-- Environ 6 Go d'espace disque et une connexion Internet.
+- Ubuntu 26.04 or a distribution based on it (Linux Mint 27), and an account with `sudo`.
+- A GPU with a working Vulkan driver. Only NVIDIA with the proprietary driver has been tested.
+- The PhotoLab installer `DxO_PhotoLab*_Setup.exe`, downloaded from DxO's website. The trial version is fine.
+- About 6 GB of disk space and an Internet connection.
 
-### Paquets Ubuntu
+### Packages
 
-Le script les installe lui-même. Sinon, avec `--skip-system`, il faut les installer à la main :
+The script installs them itself. With `--skip-system`, install them by hand:
 
 ```bash
 sudo apt install -y winbind cabextract 7zip zstd unzip curl binutils python3-venv
 ```
 
-| Paquet | Rôle |
+| Package | Purpose |
 |---|---|
-| `winbind` | Fournit `ntlm_auth`. Sans lui, PhotoLab ne peut pas communiquer avec son moteur d'export, et l'export ne se termine jamais. |
-| `cabextract` | Utilisé par winetricks (.NET, polices). |
-| `7zip` | Extraction de l'installeur PhotoLab. |
-| `zstd`, `unzip` | Décompression de vkd3d-proton et des polices. |
-| `curl` | Téléchargements. |
-| `binutils` | Commande `strings`, qui sert à lister les classes WinML. |
-| `python3-venv` | Environnement Python isolé pour `fonttools` (préparation des polices). |
+| `winbind` | Provides `ntlm_auth`. Without it, PhotoLab can't talk to its export engine, and export never finishes. |
+| `cabextract` | Used by winetricks (.NET, fonts). |
+| `7zip` | Extracts the PhotoLab installer. |
+| `zstd`, `unzip` | Unpack vkd3d-proton and the fonts. |
+| `curl` | Downloads. |
+| `binutils` | The `strings` command, used to list the WinML classes. |
+| `python3-venv` | Isolated Python environment for `fonttools` (font preparation). |
 
-Le pilote NVIDIA (testé avec `nvidia-driver-580-open`) doit déjà être installé, avec ses bibliothèques Vulkan et OpenCL. Ubuntu les installe avec le pilote propriétaire.
+The NVIDIA driver must already be installed, with its Vulkan and OpenCL libraries.
 
-### Wine Staging
+### Wine
 
-PhotoLab a besoin de **Wine Staging 11.19**, installé depuis le dépôt officiel WineHQ. Le paquet `wine` d'Ubuntu (version 10) ne convient pas. Le script fait cette installation lui-même. Pour la faire à la main :
+PhotoLab needs **Wine Staging 11.19** from the official WineHQ repository. The distribution's `wine` package doesn't work. The `dxcore.dll` patch checks Wine's original bytes, so it only applies to WineHQ's 11.19 build: other versions, and other builds of 11.19, are refused.
+
+**Default: private copy.** The script downloads WineHQ's Wine Staging 11.19 packages with `apt-get download` (apt checks their signatures), unpacks them into `~/.local/share/dxo-photolab/wine-11.19` without installing them, and the launcher uses that copy. The system Wine is left alone and can be updated. The copy uses the system's libraries, so a WineHQ Wine (any version) must be installed; if none is, the system step installs the current `winehq-staging`.
+
+**`--system-wine`:** installs `winehq-staging=11.19` system-wide, as upstream did, and holds it with `apt-mark hold`.
+
+Running the private copy from another folder than `/opt/wine-staging` hasn't been tested yet. If the script stops with "private Wine doesn't run", use `--system-wine`.
+
+To set up the WineHQ repository by hand (`resolute` is Ubuntu 26.04's codename; on Mint, use `UBUNTU_CODENAME` from `/etc/os-release`):
 
 ```bash
-# retirer le Wine d'Ubuntu s'il est installé
-sudo apt remove -y wine wine64
-
-# dépôt WineHQ
 sudo mkdir -pm755 /etc/apt/keyrings
 sudo curl -fsSL -o /etc/apt/keyrings/winehq-archive.key https://dl.winehq.org/wine-builds/winehq.key
 sudo curl -fsSL -o /etc/apt/sources.list.d/winehq-resolute.sources \
     https://dl.winehq.org/wine-builds/ubuntu/dists/resolute/winehq-resolute.sources
 sudo dpkg --add-architecture i386
 sudo apt update
-
-# Wine Staging, version fixée
-sudo apt install -y --install-recommends winehq-staging=11.19~resolute-1 wine-staging=11.19~resolute-1
-wine --version   # wine-11.19 (Staging)
-```
-
-`resolute` est le nom de code d'Ubuntu 26.04. Pour une autre version d'Ubuntu, le remplacer par la valeur de `VERSION_CODENAME` dans `/etc/os-release`.
-
-Pour empêcher qu'une mise à jour change la version de Wine (facultatif) :
-
-```bash
-sudo apt-mark hold winehq-staging wine-staging
 ```
 
 ## Installation
 
-Lancer le script dans un **vrai terminal**, parce que `sudo` doit pouvoir demander le mot de passe :
+Run the script in a **real terminal**, because `sudo` must be able to ask for the password:
 
 ```bash
-./install-dxo-photolab.sh --setup ~/Téléchargements/DxO_PhotoLab9_Setup.exe
+./install-dxo-photolab.sh --setup ~/Downloads/DxO_PhotoLab10_Setup.exe
 ```
 
-L'installation prend 20 à 40 minutes. Des fenêtres d'installation (.NET, PhotoLab, WebView2) s'ouvrent et se ferment toutes seules : il n'y a rien à cliquer.
+Installation takes 20 to 40 minutes. Installer windows (.NET, PhotoLab, WebView2) open and close by themselves: there's nothing to click.
 
-Une fois l'installation finie, lancer PhotoLab depuis le menu des applications (**DxO PhotoLab 9**) ou avec `~/.local/bin/dxo-photolab`.
+Afterwards, start PhotoLab from the application menu (**DxO PhotoLab 10**, or whichever version is installed) or with `~/.local/bin/dxo-photolab`.
 
 ### Options
 
-| Option | Effet |
+| Option | Effect |
 |---|---|
-| `--setup FICHIER` | Installeur PhotoLab. Par défaut, le script le cherche dans le dossier courant, `~/Téléchargements` et `~/Downloads`. |
-| `--prefix DOSSIER` | Préfixe Wine à créer (défaut : `~/.wine-dxo`). |
-| `--skip-system` | Ne touche pas au système : Wine Staging et les paquets doivent déjà être installés. |
-| `--no-launcher` | Ne crée ni le lanceur ni l'entrée de menu. |
-| `--redo a,b,c` | Refait des étapes déjà terminées. |
+| `--setup FILE` | PhotoLab installer. By default, the script looks in the current folder and the Downloads folder. |
+| `--prefix DIR` | Wine prefix to create (default: `~/.wine-dxo`). |
+| `--system-wine` | Use a system-wide Wine Staging 11.19 instead of a private copy. |
+| `--wine-dir DIR` | Where the private Wine goes (default: `~/.local/share/dxo-photolab/wine-11.19`). |
+| `--skip-system` | Don't touch the system (no `sudo`): the WineHQ repository and the packages must already be there. |
+| `--no-launcher` | Create neither the launcher nor the menu entry. |
+| `--redo a,b,c` | Run finished steps again. |
 
-Les versions peuvent être changées par variables d'environnement : `WINE_VERSION` (11.19), `VKD3D_VERSION` (3.0.1), `DXVK_VERSION` (3.1.1) et `DXO_LANG` (fr-FR).
+Versions can be changed with environment variables: `WINE_VERSION` (11.19), `VKD3D_VERSION` (3.0.1), `DXVK_VERSION` (3.1.1) and `DXO_LANG` (from the locale).
 
-Chaque étape terminée est marquée dans `<préfixe>/.dxo-install/`. Si le script s'arrête, il suffit de le relancer : il reprend là où il s'était arrêté.
+Each finished step is marked in `<prefix>/.dxo-install/`. If the script stops, run it again: it resumes where it stopped.
 
-Le journal se trouve dans `~/.cache/dxo-photolab-install/install.log`.
+The log is in `~/.cache/dxo-photolab-install/install.log`.
 
-## Corrections appliquées
+## Fixes applied
 
-### Composants Windows
+### Windows components
 
-| Étape | Contenu |
+| Step | Content |
 |---|---|
-| `prefix` | Préfixe Wine 64 bits `~/.wine-dxo`. |
+| `prefix` | 64-bit Wine prefix `~/.wine-dxo`. |
 | `dotnet48` | .NET Framework 4.8 (winetricks). |
-| `vcrun2022` | Runtimes Visual C++ 2022 x86 et x64, téléchargés chez Microsoft. `concrt140` est forcée en DLL native (`HKCU\Software\Wine\DllOverrides`) : il manque à celle de Wine `Concurrency::details::_Concurrent_queue_iterator_base_v4`, et les images restent sur « Loading, please wait... ». |
-| `winetricks-misc` | `d3dcompiler_47`, `corefonts`, mode Windows 11, version 24H2 (build 26100) dans le registre. |
-| `webview2` | Microsoft Edge WebView2 Runtime, version autonome. |
-| `dxvk-vkd3d` | vkd3d-proton 3.0.1 (DirectX 12) et DXVK 3.1.1 (DirectX 9 à 11). Pour `msedgewebview2.exe`, ce sont les DLL DirectX intégrées à Wine qui restent utilisées : DXVK ne gère pas la composition utilisée par WebView2. |
+| `vcrun2022` | Visual C++ 2022 runtimes x86 and x64, downloaded from Microsoft. `concrt140` is forced to the native DLL (`HKCU\Software\Wine\DllOverrides`): Wine's lacks `Concurrency::details::_Concurrent_queue_iterator_base_v4`, and images stay on "Loading, please wait...". |
+| `winetricks-misc` | `d3dcompiler_47`, `corefonts`, Windows 11 mode, version 24H2 (build 26100) in the registry. |
+| `webview2` | Microsoft Edge WebView2 Runtime, standalone version. |
+| `dxvk-vkd3d` | vkd3d-proton 3.0.1 (DirectX 12) and DXVK 3.1.1 (DirectX 9 to 11). `msedgewebview2.exe` keeps Wine's builtin DirectX DLLs: DXVK doesn't support the composition WebView2 uses. |
 
-### Installation de PhotoLab
+### PhotoLab installation
 
-| Étape | Correction |
+| Step | Fix |
 |---|---|
-| `photolab` | Le MSI est extrait de l'installeur et installé directement. Avant l'installation, les actions `CheckWindowsAppSDKRuntime` et `SetIsWebView2RuntimeRequired` sont désactivées : la première échoue sous Wine, et WebView2 est installé séparément. |
+| `photolab` | The MSI is extracted from the installer and installed directly. Before that, the actions `CheckWindowsAppSDKRuntime` and `SetIsWebView2RuntimeRequired` are disabled: the first fails under Wine, and WebView2 is installed separately. A missing action only gives a warning, and any other action about the App SDK or WebView2 is listed, to help if a new PhotoLab version fails to install. The installed version is logged. |
 
-### Carte graphique et IA
+### GPU and AI
 
-| Étape | Correction |
+| Step | Fix |
 |---|---|
-| `gpu-dxcore` | Une copie modifiée du `dxcore.dll` de Wine est placée dans le dossier de PhotoLab et chargée comme DLL native. Dans cette copie, `IsAttributeSupported` répond « oui », les propriétés inconnues valent 0, et `QueryState`/`SetState` gèrent le budget de mémoire vidéo. La mémoire vidéo annoncée est réglée sur celle de la carte (`HKCU\Software\Wine\Direct3D\VideoMemorySize`, valeur lue avec `nvidia-smi`). Sans ces corrections, PhotoLab ne propose que le processeur pour l'IA, et OpenCL est indisponible. |
-| `winml` | Les classes WinRT de `Microsoft.AI.MachineLearning.dll` sont déclarées dans le registre (`HKLM\SOFTWARE\Microsoft\WindowsRuntime\ActivatableClassId`). |
-| `patch-bootstrap` | `Microsoft.WindowsAppRuntime.Bootstrap.dll` est modifiée pour que `MddBootstrapInitialize*` répondent « succès » (le Windows App SDK ne peut pas s'initialiser sous Wine). L'original est gardé en `.orig`. |
-| `user-settings` | Dans `user.config`, `UseWindowsMLAccelerationWhenAvailable=False` et la langue `fr-FR`. Avec `patch-bootstrap`, ce réglage fait utiliser **ONNX Runtime** pour l'IA. L'autre moteur, WinML, ne peut pas charger ses modèles sous Wine, et les RAW ne s'affichent plus (erreur `0x80004001`). |
+| `gpu-dxcore` | A patched copy of Wine's `dxcore.dll` is put in PhotoLab's folder and loaded as a native DLL. In it, `IsAttributeSupported` answers "yes", unknown properties are 0, and `QueryState`/`SetState` handle the video memory budget. The reported video memory is set to the card's (`HKCU\Software\Wine\Direct3D\VideoMemorySize`, read with `nvidia-smi`). Without this, PhotoLab offers only the CPU for AI, and OpenCL is unavailable. |
+| `winml` | The WinRT classes of `Microsoft.AI.MachineLearning.dll` are declared in the registry (`HKLM\SOFTWARE\Microsoft\WindowsRuntime\ActivatableClassId`). |
+| `patch-bootstrap` | `Microsoft.WindowsAppRuntime.Bootstrap.dll` is patched so `MddBootstrapInitialize*` report success (the Windows App SDK can't initialise under Wine). The original is kept as `.orig`. |
+| `user-settings` | In `user.config`, `UseWindowsMLAccelerationWhenAvailable=False`, and the language when the file is created. With `patch-bootstrap`, this makes PhotoLab use **ONNX Runtime** for AI. The other engine, WinML, can't load its models under Wine, and RAW files no longer display (error `0x80004001`). |
 
-### Interface et fermeture
+### Interface and exit
 
-| Étape | Correction |
+| Step | Fix |
 |---|---|
-| `ui` | Accélération GPU de l'interface WPF désactivée (sinon les menus sont noirs). Lissage ClearType activé. La police Selawik, renommée en « Segoe UI », remplace la police d'interface de Windows. |
-| `patch-codepack` | Dans `Microsoft.WindowsAPICodePack.dll`, `UnregisterApplicationRecovery` ne fait plus rien : `kernel32!UnregisterApplicationRecoveryCallback` n'existe pas dans Wine, et PhotoLab plantait à la fermeture. La modification est faite avec Mono.Cecil, à l'aide d'un SDK .NET 8 téléchargé dans le cache. L'original est gardé en `.orig`. |
+| `ui` | GPU acceleration of the WPF interface disabled (otherwise menus are black). ClearType smoothing on. The Selawik font, renamed "Segoe UI", replaces Windows' interface font. |
+| `patch-codepack` | In `Microsoft.WindowsAPICodePack.dll`, `UnregisterApplicationRecovery` no longer does anything: `kernel32!UnregisterApplicationRecoveryCallback` doesn't exist in Wine, and PhotoLab crashed on exit. The change is made with Mono.Cecil, using a .NET 8 SDK downloaded into the cache. The original is kept as `.orig`. |
 
-### Lanceur `~/.local/bin/dxo-photolab`
+### Launcher `~/.local/bin/dxo-photolab`
 
-| Réglage | Raison |
+| Setting | Reason |
 |---|---|
-| `VK_DRIVER_FILES=…/nvidia_icd.json` | Ne laisser voir à Wine que la carte NVIDIA. Sinon, `llvmpipe` (une carte graphique logicielle) est utilisée par le moteur d'IA. |
-| `KRB5CCNAME=FILE:~/.wine-dxo/.no-kerberos-ccache` | Cache Kerberos vide (le fichier n'existe pas). Avec un ticket Kerberos valide (`klist`), Wine essaie Kerberos pour `host/localhost`, puis le repli sur NTLM échoue (`SEC_E_BUFFER_TOO_SMALL`) : PhotoLab ne peut pas joindre le moteur d'export, et l'export reste bloqué. Sans ticket, Wine utilise NTLM directement. |
-| `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox --disable-gpu --disable-gpu-compositing"` | Le navigateur de WebView2 plante sous Wine sans ces options. |
-| `fix-user-config.py` | Remet `UseWindowsMLAccelerationWhenAvailable=False` à chaque démarrage. |
-| Vérification de `dxcore.dll` | Si Wine a été mis à jour, le lanceur refait la copie modifiée. Si le patch ne s'applique plus, il la supprime et affiche une notification : PhotoLab utilise alors le processeur. |
+| `PATH=…/wine-11.19/bin:$PATH` | Use the private Wine copy (not with `--system-wine`). |
+| `VK_DRIVER_FILES=…/nvidia_icd.json` | Let Wine see only the NVIDIA card. Otherwise `llvmpipe` (a software GPU) is used by the AI engine. On laptops with two GPUs, this also hides the integrated one. |
+| `KRB5CCNAME=FILE:~/.wine-dxo/.no-kerberos-ccache` | Empty Kerberos cache (the file doesn't exist). With a valid Kerberos ticket (`klist`), Wine tries Kerberos for `host/localhost`, then the fallback to NTLM fails (`SEC_E_BUFFER_TOO_SMALL`): PhotoLab can't reach its export engine, and export hangs. Without a ticket, Wine uses NTLM directly. |
+| `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox --disable-gpu --disable-gpu-compositing"` | WebView2's browser crashes under Wine without these options. |
+| `fix-user-config.py` | Sets `UseWindowsMLAccelerationWhenAvailable=False` again at every start. |
+| `dxcore.dll` check | If Wine changed, the launcher redoes the patched copy. If the patch no longer applies, it removes it and shows a notification: PhotoLab then uses the CPU. |
 
-## Mises à jour
+The menu entry uses PhotoLab's own icon and `StartupWMClass=dxo.photolab.exe`, so the panel groups PhotoLab's windows under a pinned launcher.
 
-**PhotoLab :** l'installeur de la mise à jour remplace les fichiers modifiés. Il faut repasser par le script :
+## Updates
+
+**PhotoLab:** the update's installer replaces the patched files. Run the script again:
 
 ```bash
-./install-dxo-photolab.sh --skip-system --setup ~/Téléchargements/DxO_PhotoLab9_Setup.exe \
-    --redo photolab,gpu-dxcore,winml,patch-bootstrap,patch-codepack,user-settings
+./install-dxo-photolab.sh --skip-system --setup ~/Downloads/DxO_PhotoLab10_Setup.exe \
+    --redo photolab,gpu-dxcore,winml,patch-bootstrap,patch-codepack,user-settings,launcher
 ```
 
-**Wine :** le lanceur s'occupe de `dxcore.dll`. Si la notification « accélération GPU désactivée » apparaît, le nouveau Wine n'est plus compatible avec `patch_dxcore.py`. Le plus simple est alors de revenir à Wine Staging 11.19 (voir `apt-mark hold` plus haut).
+**Wine:** with the private copy, system Wine updates don't affect PhotoLab. With `--system-wine`, Wine is held at 11.19; if you release it and the notification "GPU acceleration disabled" appears, the new Wine is no longer compatible with `patch_dxcore.py`.
 
-## Dépannage
+## Troubleshooting
 
-| Symptôme | Où regarder / que faire |
+| Symptom | Where to look / what to do |
 |---|---|
-| Erreur dans PhotoLab | `~/.wine-dxo/drive_c/users/$USER/AppData/Local/DxO/DxO PhotoLab 9/Logs/DxO.PhotoLab.txt` |
-| Export bloqué | Même dossier, `DopCor.txt`. Vérifier `which ntlm_auth` (paquet `winbind`). Si `DxO.PhotoLab.txt` contient « Unable to contact DopCor instance » et que `klist` montre un ticket : lanceur créé avant cette correction, `./install-dxo-photolab.sh --skip-system --redo launcher`. |
-| Carte graphique absente des préférences | Vérifier que `dxcore.dll` est bien dans le dossier de PhotoLab, puis `./install-dxo-photolab.sh --skip-system --redo gpu-dxcore`. |
-| Images bloquées sur « Loading, please wait... » | Préfixe installé avant cette correction : `./install-dxo-photolab.sh --skip-system --redo vcrun2022`. |
-| Processus Wine bloqués | `WINEPREFIX=~/.wine-dxo wineserver -k` |
+| Error in PhotoLab | `~/.wine-dxo/drive_c/users/$USER/AppData/Local/DxO/DxO PhotoLab */Logs/DxO.PhotoLab.txt` |
+| Export hangs | Same folder, `DopCor.txt`. Check `which ntlm_auth` (package `winbind`). If `DxO.PhotoLab.txt` contains "Unable to contact DopCor instance" and `klist` shows a ticket: launcher made before this fix, `./install-dxo-photolab.sh --skip-system --redo launcher`. |
+| GPU missing from the preferences | Check that `dxcore.dll` is in PhotoLab's folder, then `./install-dxo-photolab.sh --skip-system --redo gpu-dxcore`. |
+| Images stuck on "Loading, please wait..." | Prefix installed before this fix: `./install-dxo-photolab.sh --skip-system --redo vcrun2022`. |
+| Installation fails (PhotoLab 10) | Look for "MSI action left active" warnings in the log, and in `~/.cache/dxo-photolab-install/setup-extract/msi.log`. |
+| Wine processes stuck | `PATH=~/.local/share/dxo-photolab/wine-11.19/bin:$PATH WINEPREFIX=~/.wine-dxo wineserver -k` |
 
-## Désinstallation
+## Uninstalling
 
 ```bash
-WINEPREFIX=~/.wine-dxo wineserver -k
+PATH=~/.local/share/dxo-photolab/wine-11.19/bin:$PATH WINEPREFIX=~/.wine-dxo wineserver -k
 rm -rf ~/.wine-dxo ~/.cache/dxo-photolab-install ~/.local/share/dxo-photolab
 rm -f ~/.local/bin/dxo-photolab ~/.local/share/applications/dxo-photolab.desktop \
     ~/.local/share/icons/hicolor/256x256/apps/dxo-photolab.png
-# facultatif : sudo apt remove winehq-staging wine-staging winbind
+# optional, with --system-wine: sudo apt-mark unhold winehq-staging wine-staging
 ```

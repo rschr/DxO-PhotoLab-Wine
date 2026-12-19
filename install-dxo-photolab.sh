@@ -1,49 +1,61 @@
 #!/usr/bin/env bash
-# install-dxo-photolab.sh — Installe DxO PhotoLab 9 sous Wine (Ubuntu) à partir de zéro.
+# install-dxo-photolab.sh — installs DxO PhotoLab under Wine on Ubuntu or Linux Mint, from scratch.
 #
-# Testé avec : Ubuntu 26.04, NVIDIA RTX 5070 Ti, Wine Staging 11.19, PhotoLab 9.13.1.
-# Les raisons de chaque étape sont détaillées dans README.md.
+# Upstream tested: Ubuntu 26.04, NVIDIA RTX 5070 Ti, Wine Staging 11.19, PhotoLab 9.13.1.
+# PhotoLab 10 and Linux Mint 27 are experimental. README.md explains every step.
 #
-# Le script reprend là où il s'est arrêté : chaque étape terminée est marquée dans
-# <préfixe>/.dxo-install/. Utiliser --redo pour en refaire certaines.
+# The script resumes where it stopped: each finished step is marked in
+# <prefix>/.dxo-install/. Use --redo to run steps again.
 set -euo pipefail
 
 # ---------------------------------------------------------------- versions
-WINE_VERSION="${WINE_VERSION:-11.19}"
+default_lang() {  # PhotoLab UI language from the desktop locale; anything else -> en-US
+    case "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" in
+        de*) echo de-DE ;; fr*) echo fr-FR ;; es*) echo es-ES ;;
+        it*) echo it-IT ;; ja*) echo ja-JP ;; *)  echo en-US ;;
+    esac
+}
+WINE_VERSION="${WINE_VERSION:-11.19}"   # dxcore patch validated against WineHQ's 11.19 build
 VKD3D_VERSION="${VKD3D_VERSION:-3.0.1}"
 DXVK_VERSION="${DXVK_VERSION:-3.1.1}"
 WINETRICKS_VERSION="${WINETRICKS_VERSION:-20250102}"
 FONTTOOLS_VERSION="4.55.3"
 CECIL_VERSION="0.11.6"
-DXO_LANG="${DXO_LANG:-fr-FR}"
+DXO_LANG="${DXO_LANG:-$(default_lang)}"
 
 # ---------------------------------------------------------------- options
 PREFIX="$HOME/.wine-dxo"
 SETUP=""
 DO_SYSTEM=1
 DO_LAUNCHER=1
+USE_SYSTEM_WINE=0
 REDO=""
 WORK="${XDG_CACHE_HOME:-$HOME/.cache}/dxo-photolab-install"
 LIBDIR="$HOME/.local/share/dxo-photolab"
+WINE_DIR=""
 
 STEPS=(prefix dotnet48 vcrun2022 winetricks-misc photolab webview2 dxvk-vkd3d gpu-dxcore winml ui
        patch-bootstrap patch-codepack user-settings launcher)
 
 usage() {
     cat <<EOF
-Usage : $0 [options]
+Usage: $0 [options]
 
-  --setup FICHIER   installeur DxO_PhotoLab9_Setup.exe (par défaut : cherché dans le
-                    dossier courant, ~/Téléchargements et ~/Downloads)
-  --prefix DOSSIER  préfixe Wine à créer (défaut : $PREFIX)
-  --skip-system     ne pas toucher au système (pas de sudo : Wine, winbind… déjà installés)
-  --no-launcher     ne pas créer le lanceur ~/.local/bin/dxo-photolab ni l'entrée de menu
-  --redo ÉTAPES     refaire des étapes déjà faites, séparées par des virgules
+  --setup FILE      PhotoLab installer DxO_PhotoLab*_Setup.exe (default: searched in the
+                    current folder and the Downloads folder)
+  --prefix DIR      Wine prefix to create (default: $PREFIX)
+  --system-wine     use the system's Wine (pinned WineHQ Staging $WINE_VERSION) instead of a
+                    private copy of it
+  --wine-dir DIR    where the private Wine goes (default: $LIBDIR/wine-$WINE_VERSION)
+  --skip-system     don't touch the system (no sudo: WineHQ repository, packages and tools
+                    must already be installed)
+  --no-launcher     don't create ~/.local/bin/dxo-photolab or the menu entry
+  --redo STEPS      run finished steps again, separated by commas
                     (${STEPS[*]})
-  -h, --help        cette aide
+  -h, --help        this help
 
-Variables : WINE_VERSION ($WINE_VERSION), VKD3D_VERSION ($VKD3D_VERSION),
-            DXVK_VERSION ($DXVK_VERSION), DXO_LANG ($DXO_LANG)
+Variables: WINE_VERSION ($WINE_VERSION), VKD3D_VERSION ($VKD3D_VERSION),
+           DXVK_VERSION ($DXVK_VERSION), DXO_LANG ($DXO_LANG)
 EOF
 }
 
@@ -51,35 +63,39 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --setup) SETUP="$(realpath "$2")"; shift 2 ;;
         --prefix) PREFIX="$(realpath -m "$2")"; shift 2 ;;
+        --system-wine) USE_SYSTEM_WINE=1; shift ;;
+        --wine-dir) WINE_DIR="$(realpath -m "$2")"; shift 2 ;;
         --skip-system) DO_SYSTEM=0; shift ;;
         --no-launcher) DO_LAUNCHER=0; shift ;;
         --redo) REDO="$2"; shift 2 ;;
         -h|--help) usage; exit 0 ;;
-        *) echo "Option inconnue : $1" >&2; usage; exit 1 ;;
+        *) echo "Unknown option: $1" >&2; usage; exit 1 ;;
     esac
 done
+[[ -n "$WINE_DIR" ]] || WINE_DIR="$LIBDIR/wine-$WINE_VERSION"
 
 # ---------------------------------------------------------------- helpers
 mkdir -p "$WORK" "$LIBDIR"
 LOG="$WORK/install.log"
 exec > >(tee -a "$LOG") 2>&1
 
-# messages sur stderr : stdout sert à renvoyer des valeurs via $(...)
+# messages go to stderr: stdout returns values through $(...)
 log()  { printf '\033[1;34m[dxo]\033[0m %s\n' "$*" >&2; }
-die()  { printf '\033[1;31m[dxo] ERREUR :\033[0m %s\n' "$*" >&2; exit 1; }
+warn() { printf '\033[1;33m[dxo] WARNING:\033[0m %s\n' "$*" >&2; }
+die()  { printf '\033[1;31m[dxo] ERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 
 export WINEPREFIX="$PREFIX" WINEARCH=win64 WINEDEBUG=-all
 MARK="$PREFIX/.dxo-install"
 
 winpath() { winepath -w "$1" 2>/dev/null; }
 wreg()    { wine reg add "$@" /f >/dev/null 2>&1; }
-# attend la fin des processus Wine ; au-delà de 20 min (service resté en mémoire), on les arrête
-wwait()   { timeout 1200 wineserver -w || { log "processus Wine encore actifs : arrêt"; wineserver -k || true; }; }
+# wait for Wine processes to end; after 20 min (a service left running) stop them
+wwait()   { timeout 1200 wineserver -w || { log "Wine processes still running: stopping them"; wineserver -k || true; }; }
 
-fetch() {  # fetch URL FICHIER — télécharge une seule fois (cache dans $WORK)
+fetch() {  # fetch URL FILE — downloads once (cached in $WORK)
     local url=$1 out=$2
     [[ -s "$out" ]] && return 0
-    log "  téléchargement de $(basename "$out")"
+    log "  downloading $(basename "$out")"
     mkdir -p "$(dirname "$out")"
     curl -fL --retry 3 -o "$out.part" "$url"
     mv "$out.part" "$out"
@@ -88,7 +104,7 @@ fetch() {  # fetch URL FICHIER — télécharge une seule fois (cache dans $WORK
 run_step() {
     local name=$1; shift
     if [[ -f "$MARK/$name.done" ]]; then
-        log "✓ $name (déjà fait)"
+        log "✓ $name (already done)"
         return 0
     fi
     log "▶ $name"
@@ -100,34 +116,96 @@ run_step() {
 appdir() {
     local d
     d=$(ls -d "$PREFIX/drive_c/Program Files/DxO/DxO PhotoLab "* 2>/dev/null | head -1)
-    [[ -n "$d" ]] || die "PhotoLab n'est pas installé dans $PREFIX"
+    [[ -n "$d" ]] || die "PhotoLab is not installed in $PREFIX"
     printf '%s\n' "$d"
 }
 
-# ---------------------------------------------------------------- étapes
+photolab_version() {  # ProductVersion of DxO.PhotoLab.exe, e.g. 10.1.0.123
+    python3 -I - "$(appdir)/DxO.PhotoLab.exe" <<'PY'
+import re, sys
+data = open(sys.argv[1], "rb").read()
+m = re.search("ProductVersion\0".encode("utf-16-le") + rb"(?:\0\0)*((?:[^\0]\0)+)", data)
+print(m.group(1).decode("utf-16-le").split("+")[0] if m else "unknown")
+PY
+}
+
+ubuntu_codename() {
+    # Linux Mint: VERSION_CODENAME is Mint's own name (e.g. adrien); WineHQ needs Ubuntu's (resolute)
+    # shellcheck disable=SC1091
+    ( . /etc/os-release; printf '%s\n' "${UBUNTU_CODENAME:-$VERSION_CODENAME}" )
+}
+
+winehq_installed() {  # true if any WineHQ Wine package is installed (provides Wine's library dependencies)
+    grep -q '^install ok installed' <<< "$(dpkg-query -W -f='${Status} ${Package}\n' \
+        wine-stable wine-staging wine-devel 2>/dev/null || true)"
+}
+
+# ---------------------------------------------------------------- steps
 
 step_system() {
-    # shellcheck disable=SC1091
-    . /etc/os-release
-    local codename=$VERSION_CODENAME v
+    local codename v
+    codename=$(ubuntu_codename)
     v="${WINE_VERSION}~${codename}-1"
-    log "▶ system (sudo) : Wine Staging $v, winbind et outils"
+    log "▶ system (sudo): WineHQ repository, winbind and tools (Ubuntu base: $codename)"
     sudo -v
-    for p in wine wine64; do
-        if dpkg -l "$p" 2>/dev/null | grep -q '^ii'; then
-            log "  suppression du paquet Ubuntu '$p' (remplacé par WineHQ)"
-            sudo apt remove -y "$p"
-        fi
-    done
-    sudo mkdir -pm755 /etc/apt/keyrings
-    sudo curl -fsSL -o /etc/apt/keyrings/winehq-archive.key https://dl.winehq.org/wine-builds/winehq.key
-    sudo curl -fsSL -o "/etc/apt/sources.list.d/winehq-$codename.sources" \
-        "https://dl.winehq.org/wine-builds/ubuntu/dists/$codename/winehq-$codename.sources"
+    # WineHQ repository, unless one is already configured (two entries with different
+    # Signed-By keys would make apt refuse to work)
+    if grep -rqs 'dl.winehq.org' /etc/apt/sources.list /etc/apt/sources.list.d/; then
+        log "  WineHQ repository already configured"
+    else
+        sudo mkdir -pm755 /etc/apt/keyrings
+        sudo curl -fsSL -o /etc/apt/keyrings/winehq-archive.key https://dl.winehq.org/wine-builds/winehq.key
+        sudo curl -fsSL -o "/etc/apt/sources.list.d/winehq-$codename.sources" \
+            "https://dl.winehq.org/wine-builds/ubuntu/dists/$codename/winehq-$codename.sources"
+    fi
     sudo dpkg --add-architecture i386
     sudo apt update
-    sudo apt install -y --install-recommends "winehq-staging=$v" "wine-staging=$v"
-    # winbind : ntlm_auth, indispensable à la communication PhotoLab <-> moteur d'export (WCF)
+    if [[ $USE_SYSTEM_WINE -eq 1 ]] || ! winehq_installed; then
+        for p in wine wine64; do
+            if grep -q '^ii' <<< "$(dpkg -l "$p" 2>/dev/null || true)"; then
+                log "  removing the distribution's '$p' package (replaced by WineHQ)"
+                sudo apt remove -y "$p"
+            fi
+        done
+    fi
+    if [[ $USE_SYSTEM_WINE -eq 1 ]]; then
+        sudo apt install -y --install-recommends "winehq-staging=$v" "wine-staging=$v"
+        sudo apt-mark hold winehq-staging wine-staging
+    elif ! winehq_installed; then
+        # the private Wine copy uses the system's libraries: a current WineHQ Staging pulls them in
+        log "  no WineHQ Wine installed: installing the current winehq-staging for its dependencies"
+        sudo apt install -y --install-recommends winehq-staging
+    fi
+    # winbind: ntlm_auth, needed for PhotoLab to talk to its export engine (WCF)
     sudo apt install -y winbind cabextract 7zip zstd unzip curl binutils python3-venv
+}
+
+install_local_wine() {
+    # Private copy of WineHQ Wine Staging $WINE_VERSION: the packages are downloaded with apt
+    # (signatures checked) and unpacked, not installed. The system Wine stays free to update.
+    local codename v d
+    codename=$(ubuntu_codename)
+    v="${WINE_VERSION}~${codename}-1"
+    if [[ -x "$WINE_DIR/bin/wine" ]] && grep -q "^wine-$WINE_VERSION\b" <<< "$("$WINE_DIR/bin/wine" --version 2>/dev/null || true)"; then
+        log "✓ private Wine $WINE_VERSION already present: $WINE_DIR"
+        return 0
+    fi
+    command -v apt-get >/dev/null && command -v dpkg-deb >/dev/null || die "apt-get/dpkg-deb not found"
+    log "▶ private Wine Staging $v -> $WINE_DIR"
+    d="$WORK/wine-$v"
+    rm -rf "$d"; mkdir -p "$d/root"
+    (cd "$d" && apt-get download "wine-staging-amd64=$v" "wine-staging=$v") \
+        || die "can't download Wine Staging $v (WineHQ repository missing, or apt update needed? run without --skip-system)"
+    (cd "$d" && apt-get download "wine-staging-i386:i386=$v") \
+        || warn "wine-staging-i386 $v not downloadable (i386 architecture not enabled?): continuing without it"
+    local deb
+    for deb in "$d"/*.deb; do dpkg-deb -x "$deb" "$d/root"; done
+    [[ -x "$d/root/opt/wine-staging/bin/wine" ]] || die "unexpected package layout: no opt/wine-staging/bin/wine in $d/root"
+    rm -rf "$WINE_DIR"; mkdir -p "$(dirname "$WINE_DIR")"
+    mv "$d/root/opt/wine-staging" "$WINE_DIR"
+    rm -rf "$d"
+    grep -q "^wine-$WINE_VERSION\b" <<< "$("$WINE_DIR/bin/wine" --version 2>/dev/null || true)" \
+        || die "private Wine doesn't run or reports the wrong version (try --system-wine)"
 }
 
 check_tools() {
@@ -135,9 +213,9 @@ check_tools() {
     for t in wine wineserver winepath 7z cabextract zstd unzip curl strings python3 ntlm_auth; do
         command -v "$t" >/dev/null || missing+=("$t")
     done
-    [[ ${#missing[@]} -eq 0 ]] || die "outils manquants : ${missing[*]} (relancer sans --skip-system)"
-    python3 -c 'import venv' 2>/dev/null || die "python3-venv manquant"
-    log "Wine : $(wine --version)"
+    [[ ${#missing[@]} -eq 0 ]] || die "missing tools: ${missing[*]} (run again without --skip-system)"
+    python3 -c 'import venv' 2>/dev/null || die "python3-venv missing"
+    log "Wine: $(wine --version) ($(command -v wine))"
 }
 
 step_prefix() {
@@ -155,27 +233,27 @@ winetricks_bin() {
 step_dotnet48() {
     "$(winetricks_bin)" -q dotnet48
     wwait
-    [[ -d "$PREFIX/drive_c/windows/Microsoft.NET/Framework64/v4.0.30319" ]] || die ".NET 4.8 absent après installation"
+    [[ -d "$PREFIX/drive_c/windows/Microsoft.NET/Framework64/v4.0.30319" ]] || die ".NET 4.8 missing after installation"
 }
 
 step_vcrun2022() {
-    # le verbe winetricks vcrun2022 échoue (téléchargement via archive.org) : installation directe
+    # the winetricks verb vcrun2022 fails (downloads from archive.org): install directly
     local d="$WORK/vcrun2022"
     fetch https://aka.ms/vs/17/release/vc_redist.x86.exe "$d/vc_redist.x86.exe"
     fetch https://aka.ms/vs/17/release/vc_redist.x64.exe "$d/vc_redist.x64.exe"
     wine "$d/vc_redist.x86.exe" /install /quiet /norestart || true
     wine "$d/vc_redist.x64.exe" /install /quiet /norestart || true
     wwait
-    [[ -f "$PREFIX/drive_c/windows/system32/msvcp140.dll" ]] || die "Visual C++ 2022 non installé"
-    # concrt140 de Wine : Concurrency::details::_Concurrent_queue_iterator_base_v4 absent ->
-    # le chargement des images s'arrête (« Loading, please wait... »). DLL de Microsoft à la place.
+    [[ -f "$PREFIX/drive_c/windows/system32/msvcp140.dll" ]] || die "Visual C++ 2022 not installed"
+    # Wine's concrt140 lacks Concurrency::details::_Concurrent_queue_iterator_base_v4 ->
+    # image loading stops ("Loading, please wait..."). Use Microsoft's DLL instead.
     wreg 'HKCU\Software\Wine\DllOverrides' /v concrt140 /t REG_SZ /d native,builtin
 }
 
 step_winetricks_misc() {
     "$(winetricks_bin)" -q d3dcompiler_47 corefonts win11
     wwait
-    # PhotoLab 9 refuse les builds Windows < 24H2
+    # PhotoLab 9 refuses Windows builds before 24H2; PhotoLab 10's AI masks need 24H2 too
     local k='HKLM\Software\Microsoft\Windows NT\CurrentVersion'
     wreg "$k" /v CurrentBuild /t REG_SZ /d 26100
     wreg "$k" /v CurrentBuildNumber /t REG_SZ /d 26100
@@ -185,39 +263,55 @@ step_winetricks_misc() {
 }
 
 step_photolab() {
-    [[ -n "$SETUP" && -f "$SETUP" ]] || die "installeur introuvable (option --setup)"
+    [[ -n "$SETUP" && -f "$SETUP" ]] || die "installer not found (option --setup)"
     local x="$WORK/setup-extract"
     rm -rf "$x"; mkdir -p "$x/idt"
-    log "  extraction de $(basename "$SETUP")"
+    log "  extracting $(basename "$SETUP")"
     7z x -y -o"$x" "$SETUP" >/dev/null
     local msi
     msi=$(ls "$x"/*.msi | head -1)
-    [[ -f "$msi" ]] || die "pas de .msi dans l'installeur"
+    [[ -f "$msi" ]] || die "no .msi in the installer"
     cp "$msi" "$x/patched.msi"
 
-    # Désactive les actions qui vérifient/installent le Windows App SDK (impossible sous Wine)
-    # et WebView2 (installé séparément, étape webview2).
-    log "  modification du MSI (CheckWindowsAppSDKRuntime, SetIsWebView2RuntimeRequired)"
+    # Disable the actions that check/install the Windows App SDK (impossible under Wine)
+    # and WebView2 (installed separately, step webview2).
     wine msidb -d "$(winpath "$x/patched.msi")" -f "$(winpath "$x/idt")" -e InstallExecuteSequence
-    local idt="$x/idt/InstallExecuteSequence.idt"
-    sed -i -E 's/^(SetIsWebView2RuntimeRequired|CheckWindowsAppSDKRuntime)\t[^\t]*\t/\1\t0\t/' "$idt"
-    grep -q $'^CheckWindowsAppSDKRuntime\t0\t' "$idt" || die "modification du MSI impossible"
+    local idt="$x/idt/InstallExecuteSequence.idt" a disabled=0
+    for a in CheckWindowsAppSDKRuntime SetIsWebView2RuntimeRequired; do
+        if grep -q "^$a"$'\t' "$idt"; then
+            sed -i -E "s/^($a)\t[^\t]*\t/\1\t0\t/" "$idt"
+            grep -q "^$a"$'\t0\t' "$idt" || die "could not disable MSI action $a"
+            log "  MSI action $a disabled"
+            disabled=$((disabled + 1))
+        else
+            warn "MSI action $a not found (installer changed?)"
+        fi
+    done
+    # other actions about the App SDK or WebView2 (PhotoLab 10?): listed to help if installation fails
+    grep -iE 'appsdk|appruntime|webview' "$idt" \
+        | grep -vE "^(CheckWindowsAppSDKRuntime|SetIsWebView2RuntimeRequired)"$'\t' \
+        | cut -f1,2 | while IFS=$'\t' read -r a c; do warn "MSI action left active: $a (condition: ${c:-none})"; done
+    [[ $disabled -gt 0 ]] || warn "no MSI action disabled: the installation may fail, see $x/msi.log"
     wine msidb -d "$(winpath "$x/patched.msi")" -f "$(winpath "$x/idt")" -i InstallExecuteSequence.idt
 
-    log "  installation (fenêtre de progression, aucun clic nécessaire)"
+    log "  installing (progress window, nothing to click)"
     (cd "$x" && wine msiexec /i patched.msi /qb /l*v "$(winpath "$x/msi.log")") || true
     wwait
-    [[ -f "$(appdir)/DxO.PhotoLab.exe" ]] || die "installation échouée, voir $x/msi.log"
+    [[ -f "$(appdir)/DxO.PhotoLab.exe" ]] || die "installation failed, see $x/msi.log"
+    local ver
+    ver=$(photolab_version)
+    log "  installed: $(basename "$(appdir)") $ver"
+    [[ "$ver" == 9.* ]] || warn "PhotoLab $ver: upstream only tested 9.13.1, the following patches may not fit"
 }
 
 step_webview2() {
     local f="$WORK/webview2/MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
     fetch "https://go.microsoft.com/fwlink/?linkid=2124701" "$f"
     wine "$f" /silent /install || true
-    # MicrosoftEdgeUpdate.exe reste en mémoire après l'installation : wineserver -w ne rendrait jamais la main
+    # MicrosoftEdgeUpdate.exe stays running after installation: wineserver -w would never return
     wineserver -k || true
     ls "$PREFIX/drive_c/Program Files (x86)/Microsoft/EdgeWebView/Application/"*/msedgewebview2.exe >/dev/null 2>&1 \
-        || die "WebView2 non installé"
+        || die "WebView2 not installed"
 }
 
 step_dxvk_vkd3d() {
@@ -233,7 +327,7 @@ step_dxvk_vkd3d() {
     for dll in d3d12 d3d12core d3d11 d3d10core d3d9 d3d8 dxgi; do
         wreg 'HKCU\Software\Wine\DllOverrides' /v "$dll" /t REG_SZ /d native
     done
-    # WebView2 : DXVK n'implémente pas CreateSwapChainForComposition -> DirectX intégré de Wine
+    # WebView2: DXVK doesn't implement CreateSwapChainForComposition -> Wine's builtin DirectX
     for dll in dxgi d3d11 d3d10core d3d12 d3d12core d3d9; do
         wreg 'HKCU\Software\Wine\AppDefaults\msedgewebview2.exe\DllOverrides' /v "$dll" /t REG_SZ /d builtin
     done
@@ -351,32 +445,33 @@ wine_dxcore() {
 }
 
 step_gpu_dxcore() {
-    # Sans ça, PhotoLab ne voit pas la carte graphique (« CPU » seulement, OpenCL indisponible) :
-    # la DXCore de Wine est un ensemble de stubs. Copie corrigée chargée comme DLL native.
+    # Without this, PhotoLab doesn't see the GPU ("CPU" only, no OpenCL): Wine's DXCore is a
+    # set of stubs. A patched copy is loaded as a native DLL.
     local src app vram
     src=$(wine_dxcore)
     app=$(appdir)
-    [[ -f "$src" ]] || die "dxcore.dll de Wine introuvable ($src)"
+    [[ -f "$src" ]] || die "Wine's dxcore.dll not found ($src)"
     install_dxcore_patcher
     python3 -I "$LIBDIR/patch_dxcore.py" "$src" "$app/dxcore.dll"
     sha256sum < "$src" > "$LIBDIR/dxcore.src.sha256"
     wreg 'HKCU\Software\Wine\DllOverrides' /v dxcore /t REG_SZ /d native,builtin
-    # Mémoire vidéo annoncée par wined3d/DXCore (Wine annonce sinon ~165 Mo)
+    # video memory reported by wined3d/DXCore (otherwise Wine reports ~165 MB)
     vram=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -1 || true)
     [[ "$vram" =~ ^[0-9]+$ ]] || vram=8192
-    log "  mémoire vidéo annoncée : $vram Mo"
+    log "  reported video memory: $vram MB"
     wreg 'HKCU\Software\Wine\Direct3D' /v VideoMemorySize /t REG_SZ /d "$vram"
 }
 
 step_winml() {
-    # Classes WinRT de WinML : normalement trouvées via le Windows App SDK, ici déclarées au registre.
-    local app reg="$WORK/winml.reg" dll c
+    # WinML's WinRT classes: normally found through the Windows App SDK, here declared in the registry
+    local app reg="$WORK/winml.reg" dll c n
     app=$(appdir)
     local winapp
     winapp=$(winpath "$app")
     winapp=${winapp//\\/\\\\}
     printf 'Windows Registry Editor Version 5.00\r\n\r\n' > "$reg"
     for dll in Microsoft.AI.MachineLearning Microsoft.Windows.AI.MachineLearning; do
+        [[ -f "$app/$dll.dll" ]] || { log "  $dll.dll not present"; continue; }
         { strings -e l "$app/$dll.dll"; strings "$app/$dll.dll"; } \
             | grep -E "^${dll//./\\.}\.[A-Za-z0-9]+$" | grep -v -E '\.dll$|\.I[A-Z]' | sort -u \
             | while read -r c; do
@@ -384,22 +479,24 @@ step_winml() {
                     "$c" "$winapp" "$dll"
             done >> "$reg"
     done
-    log "  $(grep -c ActivatableClassId "$reg") classes WinML déclarées"
+    n=$(grep -c ActivatableClassId "$reg" || true)
+    [[ "$n" -gt 0 ]] || die "no WinML classes found in PhotoLab's DLLs"
+    log "  $n WinML classes declared"
     wine regedit /S "$(winpath "$reg")"
     wwait
 }
 
 step_ui() {
-    # Menus noirs : rendu logiciel pour l'interface WPF (le traitement d'image reste sur GPU)
+    # black menus: software rendering for the WPF interface (image processing stays on the GPU)
     wreg 'HKCU\Software\Microsoft\Avalon.Graphics' /v DisableHWAcceleration /t REG_DWORD /d 1
-    # Lissage des polices (ClearType RGB)
+    # font smoothing (ClearType RGB)
     local k='HKCU\Control Panel\Desktop'
     wreg "$k" /v FontSmoothing /t REG_SZ /d 2
     wreg "$k" /v FontSmoothingType /t REG_DWORD /d 2
     wreg "$k" /v FontSmoothingGamma /t REG_DWORD /d 1400
     wreg "$k" /v FontSmoothingOrientation /t REG_DWORD /d 1
 
-    # Segoe UI absente sous Wine : Selawik (police libre Microsoft, mêmes métriques) renommée
+    # Segoe UI is missing under Wine: Selawik (Microsoft's free font, same metrics), renamed
     local s="$WORK/selawik" venv="$WORK/venv"
     fetch https://github.com/microsoft/Selawik/releases/download/1.01/Selawik_Release.zip "$s/Selawik_Release.zip"
     unzip -o -q "$s/Selawik_Release.zip" -d "$s/x"
@@ -436,10 +533,11 @@ PY
 }
 
 step_patch_bootstrap() {
-    # Le Windows App SDK ne peut pas s'initialiser sous Wine. On fait répondre « succès » au
-    # bootstrapper : PhotoLab peut alors activer le moteur IA ONNX (cf. étape user-settings).
+    # The Windows App SDK can't initialise under Wine. The bootstrapper is made to report
+    # success, so PhotoLab can use the ONNX AI engine (see step user-settings).
     local b
     b="$(appdir)/Microsoft.WindowsAppRuntime.Bootstrap.dll"
+    [[ -f "$b" || -f "$b.orig" ]] || die "Microsoft.WindowsAppRuntime.Bootstrap.dll not found in $(appdir)"
     [[ -f "$b.orig" ]] || cp "$b" "$b.orig"
     cat > "$WORK/patch_bootstrap.py" <<'PY'
 import struct, sys
@@ -450,7 +548,7 @@ assert data[pe:pe + 4] == b"PE\0\0"
 nsect = struct.unpack_from("<H", data, pe + 6)[0]
 optsize = struct.unpack_from("<H", data, pe + 20)[0]
 opt = pe + 24
-assert struct.unpack_from("<H", data, opt)[0] == 0x20B, "PE32+ attendu"
+assert struct.unpack_from("<H", data, opt)[0] == 0x20B, "PE32+ expected"
 sections = []
 for i in range(nsect):
     vsize, vaddr, rawsize, rawptr = struct.unpack_from("<IIII", data, opt + optsize + 40 * i + 8)
@@ -473,18 +571,19 @@ for i in range(nnames):
     patch = b"\xC3" if name == "MddBootstrapShutdown" else b"\x31\xC0\xC3"  # ret / xor eax,eax; ret
     data[fo:fo + len(patch)] = patch
     done += 1
-    print(f"  {name} patché")
-assert done >= 3, "exports MddBootstrap* introuvables"
+    print(f"  {name} patched")
+assert done >= 3, "MddBootstrap* exports not found"
 open(dst, "wb").write(data)
 PY
     python3 -I "$WORK/patch_bootstrap.py" "$b.orig" "$b"
 }
 
 step_patch_codepack() {
-    # À la fermeture, PhotoLab appelle kernel32!UnregisterApplicationRecoveryCallback, absente de
-    # Wine -> plantage. On neutralise l'appel dans Microsoft.WindowsAPICodePack.dll (Mono.Cecil).
+    # On exit, PhotoLab calls kernel32!UnregisterApplicationRecoveryCallback, which Wine lacks ->
+    # crash. The call is removed from Microsoft.WindowsAPICodePack.dll (Mono.Cecil).
     local l
     l="$(appdir)/Microsoft.WindowsAPICodePack.dll"
+    [[ -f "$l" || -f "$l.orig" ]] || die "Microsoft.WindowsAPICodePack.dll not found in $(appdir)"
     [[ -f "$l.orig" ]] || cp "$l" "$l.orig"
     local dn="$WORK/dotnet" p="$WORK/cecil-patcher"
     export DOTNET_ROOT="$dn" DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 \
@@ -499,21 +598,21 @@ step_patch_codepack() {
             && "$dn/dotnet" add package Mono.Cecil --version "$CECIL_VERSION" >/dev/null)
     fi
     cat > "$p/Program.cs" <<'CS'
-// Usage: cecil-patcher <in.dll> <out.dll> <Type.Complet> <Méthode> : rend une méthode void vide.
+// Usage: cecil-patcher <in.dll> <out.dll> <Full.Type.Name> <Method> : empties a void method.
 using Mono.Cecil;
 using Mono.Cecil.Cil;
 var resolver = new DefaultAssemblyResolver();
 resolver.AddSearchDirectory(Path.GetDirectoryName(Path.GetFullPath(args[0])));
 using var asm = AssemblyDefinition.ReadAssembly(args[0], new ReaderParameters { AssemblyResolver = resolver });
-var type = asm.MainModule.GetType(args[2]) ?? throw new Exception("type introuvable");
+var type = asm.MainModule.GetType(args[2]) ?? throw new Exception("type not found");
 var method = type.Methods.Single(m => m.Name == args[3]);
-if (method.ReturnType.FullName != "System.Void") throw new Exception("méthode non void");
+if (method.ReturnType.FullName != "System.Void") throw new Exception("method is not void");
 method.Body.Instructions.Clear();
 method.Body.ExceptionHandlers.Clear();
 method.Body.Variables.Clear();
 method.Body.GetILProcessor().Emit(OpCodes.Ret);
 asm.Write(args[1]);
-Console.WriteLine($"  {method.FullName} neutralisée");
+Console.WriteLine($"  {method.FullName} emptied");
 CS
     (cd "$p" && "$dn/dotnet" run -- "$l.orig" "$WORK/Microsoft.WindowsAPICodePack.dll" \
         Microsoft.WindowsAPICodePack.ApplicationServices.ApplicationRestartRecoveryManager \
@@ -523,19 +622,19 @@ CS
 
 install_user_config_fixer() {
     cat > "$LIBDIR/fix-user-config.py" <<'PY'
-"""Impose les réglages utilisateur de PhotoLab nécessaires sous Wine (lancé à chaque démarrage).
+"""Enforces PhotoLab user settings needed under Wine (run at every start).
 
-- UseWindowsMLAccelerationWhenAvailable=False : PhotoLab utilise alors ONNX Runtime pour l'IA.
-  L'autre moteur (WinML) charge ses modèles via une API WinRT que Wine n'implémente pas
-  (RandomAccessStreamReference.CreateFromStream) et les RAW ne s'affichent plus (0x80004001).
-- PrefsLanguage : seulement à la création du fichier (le choix fait ensuite dans PhotoLab est gardé).
+- UseWindowsMLAccelerationWhenAvailable=False: PhotoLab then uses ONNX Runtime for AI.
+  The other engine (WinML) loads its models through a WinRT API that Wine lacks
+  (RandomAccessStreamReference.CreateFromStream), and RAW files no longer display (0x80004001).
+- PrefsLanguage: only when the file is created (a later choice made in PhotoLab is kept).
 
-Usage : fix-user-config.py <WINEPREFIX> [langue]
+Usage: fix-user-config.py <WINEPREFIX> [language]
 """
 import glob, os, re, sys
 
 prefix = sys.argv[1]
-lang = sys.argv[2] if len(sys.argv) > 2 else "fr-FR"
+lang = sys.argv[2] if len(sys.argv) > 2 else "en-US"
 user = os.environ.get("USER") or os.getlogin()
 exes = glob.glob(os.path.join(prefix, "drive_c/Program Files/DxO/DxO PhotoLab */DxO.PhotoLab.exe"))
 if not exes:
@@ -596,27 +695,30 @@ step_user_settings() {
 step_launcher() {
     install_user_config_fixer
     install_dxcore_patcher
-    local vk=""
+    local vk="" winepath_line="" name
     if [[ -f /usr/share/vulkan/icd.d/nvidia_icd.json ]]; then
-        # sinon llvmpipe (GPU logiciel) est vu en premier et sert de carte « WARP » au moteur IA
+        # otherwise llvmpipe (software GPU) is seen first and used as the "WARP" device by the AI engine
         vk='export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/nvidia_icd.json'
     fi
+    [[ $USE_SYSTEM_WINE -eq 0 ]] && winepath_line="export PATH=\"$WINE_DIR/bin:\$PATH\""
+    name=$(basename "$(appdir)")
     mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications"
     cat > "$HOME/.local/bin/dxo-photolab" <<EOF
 #!/bin/bash
-# Lanceur DxO PhotoLab (généré par install-dxo-photolab.sh)
+# DxO PhotoLab launcher (generated by install-dxo-photolab.sh)
+$winepath_line
 export WINEPREFIX="$PREFIX"
 export WINEDEBUG=-all DXVK_LOG_LEVEL=none VKD3D_DEBUG=none
 $vk
-# Kerberos : avec un ticket valide, la négociation Kerberos -> NTLM de Wine échoue
-# (SEC_E_BUFFER_TOO_SMALL) et l'export reste bloqué. Cache vide : NTLM directement.
+# Kerberos: with a valid ticket, Wine's Kerberos -> NTLM negotiation fails
+# (SEC_E_BUFFER_TOO_SMALL) and export hangs. Empty cache: NTLM directly.
 export KRB5CCNAME="FILE:$PREFIX/.no-kerberos-ccache"
-# WebView2 : pas de sandbox Chromium sous Wine, et rendu logiciel (DirectComposition non supporté)
+# WebView2: no Chromium sandbox under Wine, and software rendering (no DirectComposition)
 export WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox --disable-gpu --disable-gpu-compositing"
 python3 -I "$LIBDIR/fix-user-config.py" "\$WINEPREFIX" "$DXO_LANG" || true
 APP="\$(ls -d "\$WINEPREFIX/drive_c/Program Files/DxO/DxO PhotoLab "* | head -1)"
-# Wine mis à jour ? Refaire la copie corrigée de dxcore.dll (sinon la retirer : PhotoLab
-# repasse sur le processeur au lieu d'utiliser une DLL d'une autre version de Wine).
+# Wine changed? Redo the patched dxcore.dll (or remove it: PhotoLab falls back to the CPU
+# rather than using a DLL from another Wine version).
 SRC="\$(dirname "\$(dirname "\$(readlink -f "\$(command -v wine)")")")/lib/wine/x86_64-windows/dxcore.dll"
 if [ -f "\$SRC" ] && [ "\$(sha256sum < "\$SRC")" != "\$(cat "$LIBDIR/dxcore.src.sha256" 2>/dev/null)" ]; then
     if python3 -I "$LIBDIR/patch_dxcore.py" "\$SRC" "\$APP/dxcore.dll.new" >/dev/null 2>&1; then
@@ -624,13 +726,13 @@ if [ -f "\$SRC" ] && [ "\$(sha256sum < "\$SRC")" != "\$(cat "$LIBDIR/dxcore.src.
         sha256sum < "\$SRC" > "$LIBDIR/dxcore.src.sha256"
     else
         rm -f "\$APP/dxcore.dll" "\$APP/dxcore.dll.new"
-        notify-send "DxO PhotoLab" "Wine a changé : accélération GPU désactivée (relancer install-dxo-photolab.sh --redo gpu-dxcore)" 2>/dev/null || true
+        notify-send "DxO PhotoLab" "Wine changed: GPU acceleration disabled (run install-dxo-photolab.sh --redo gpu-dxcore)" 2>/dev/null || true
     fi
 fi
 cd "\$APP" && exec wine DxO.PhotoLab.exe "\$@"
 EOF
     chmod +x "$HOME/.local/bin/dxo-photolab"
-    # Icône de PhotoLab : la version 256 px est un PNG dans les ressources de DxO.PhotoLab.exe
+    # PhotoLab's icon: the 256 px version is a PNG in DxO.PhotoLab.exe's resources
     local icon=wine ico="$WORK/icon" f
     rm -rf "$ico"
     7z e -y -o"$ico" "$(appdir)/DxO.PhotoLab.exe" '.rsrc/ICON/*' >/dev/null 2>&1 || true
@@ -641,11 +743,11 @@ EOF
             break
         fi
     done
-    # StartupWMClass : classe des fenêtres Wine (nom de l'exe), pour que le dock les rattache à l'entrée
+    # StartupWMClass: class of Wine's windows (the exe name), so the panel groups them under the entry
     cat > "$HOME/.local/share/applications/dxo-photolab.desktop" <<EOF
 [Desktop Entry]
-Name=DxO PhotoLab 9
-Comment=Développement photo RAW (Wine)
+Name=$name
+Comment=RAW photo processing (Wine)
 Exec=$HOME/.local/bin/dxo-photolab
 Type=Application
 Categories=Graphics;Photography;
@@ -656,16 +758,20 @@ EOF
 
 # ---------------------------------------------------------------- main
 if [[ -z "$SETUP" ]]; then
-    SETUP=$(ls "$PWD"/DxO_PhotoLab*Setup*.exe "$HOME"/Téléchargements/DxO_PhotoLab*Setup*.exe \
-               "$HOME"/Downloads/DxO_PhotoLab*Setup*.exe 2>/dev/null | head -1 || true)
+    dl=$(xdg-user-dir DOWNLOAD 2>/dev/null || true)
+    SETUP=$(ls "$PWD"/DxO_PhotoLab*Setup*.exe ${dl:+"$dl"/DxO_PhotoLab*Setup*.exe} \
+               "$HOME"/Downloads/DxO_PhotoLab*Setup*.exe "$HOME"/Téléchargements/DxO_PhotoLab*Setup*.exe \
+               2>/dev/null | head -1 || true)
 fi
 
-log "Journal : $LOG"
-log "Préfixe : $PREFIX"
-log "Installeur : ${SETUP:-(non trouvé)}"
+log "Log: $LOG"
+log "Prefix: $PREFIX"
+log "Installer: ${SETUP:-(not found)}"
+log "Wine: $([[ $USE_SYSTEM_WINE -eq 1 ]] && echo "system" || echo "private copy in $WINE_DIR")"
+log "PhotoLab language: $DXO_LANG"
 
 if [[ -d "$PREFIX" && ! -d "$MARK" ]]; then
-    die "$PREFIX existe déjà et n'a pas été créé par ce script : supprimez-le ou utilisez --prefix"
+    die "$PREFIX already exists and wasn't created by this script: delete it or use --prefix"
 fi
 
 IFS=',' read -r -a redo_list <<< "$REDO"
@@ -674,6 +780,10 @@ for s in "${redo_list[@]}"; do
 done
 
 [[ $DO_SYSTEM -eq 1 ]] && step_system
+if [[ $USE_SYSTEM_WINE -eq 0 ]]; then
+    install_local_wine
+    export PATH="$WINE_DIR/bin:$PATH" WINE="$WINE_DIR/bin/wine" WINESERVER="$WINE_DIR/bin/wineserver"
+fi
 check_tools
 
 run_step prefix          step_prefix
@@ -694,6 +804,6 @@ if [[ $DO_LAUNCHER -eq 1 ]]; then
 fi
 
 wineserver -k || true
-log "Installation terminée."
-[[ $DO_LAUNCHER -eq 1 ]] && log "Lancer : menu « DxO PhotoLab 9 » ou ~/.local/bin/dxo-photolab"
+log "Installation finished."
+[[ $DO_LAUNCHER -eq 1 ]] && log "Start: menu entry \"$(basename "$(appdir)")\" or ~/.local/bin/dxo-photolab"
 exit 0
