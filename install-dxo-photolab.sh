@@ -10,6 +10,7 @@
 set -euo pipefail
 
 # ---------------------------------------------------------------- versions
+SCRIPT_VERSION="1.0.0"
 default_lang() {  # PhotoLab UI language from the desktop locale; anything else -> en-US
     case "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" in
         de*) echo de-DE ;; fr*) echo fr-FR ;; es*) echo es-ES ;;
@@ -23,6 +24,7 @@ WINETRICKS_VERSION="${WINETRICKS_VERSION:-20250102}"
 FONTTOOLS_VERSION="4.55.3"
 CECIL_VERSION="0.11.6"
 DXO_LANG="${DXO_LANG:-$(default_lang)}"
+DXO_DPI="${DXO_DPI:-}"                  # interface DPI (96 = 100 %, 144 = 150 %); unset: unchanged
 
 # ---------------------------------------------------------------- options
 PREFIX="$HOME/.wine-dxo"
@@ -36,10 +38,12 @@ LIBDIR="$HOME/.local/share/dxo-photolab"
 WINE_DIR=""
 
 STEPS=(prefix dotnet48 vcrun2022 winetricks-misc photolab webview2 dxvk-vkd3d gpu-dxcore winml ui
-       patch-bootstrap patch-codepack user-settings launcher)
+       patch-bootstrap patch-codepack patch-dpi user-settings launcher)
 
 usage() {
     cat <<EOF
+install-dxo-photolab.sh $SCRIPT_VERSION
+
 Usage: $0 [options]
 
   --setup FILE      PhotoLab installer DxO_PhotoLab*_Setup.exe (default: searched in the
@@ -54,9 +58,11 @@ Usage: $0 [options]
   --redo STEPS      run finished steps again, separated by commas
                     (${STEPS[*]})
   -h, --help        this help
+  --version         show the script version
 
 Variables: WINE_VERSION ($WINE_VERSION), VKD3D_VERSION ($VKD3D_VERSION),
-           DXVK_VERSION ($DXVK_VERSION), DXO_LANG ($DXO_LANG)
+           DXVK_VERSION ($DXVK_VERSION), DXO_LANG ($DXO_LANG),
+           DXO_DPI (${DXO_DPI:-unset}: interface DPI, e.g. 144 for 150 %)
 EOF
 }
 
@@ -70,6 +76,7 @@ while [[ $# -gt 0 ]]; do
         --no-launcher) DO_LAUNCHER=0; shift ;;
         --redo) REDO="$2"; shift 2 ;;
         -h|--help) usage; exit 0 ;;
+        --version) echo "install-dxo-photolab.sh $SCRIPT_VERSION"; exit 0 ;;
         *) echo "Unknown option: $1" >&2; usage; exit 1 ;;
     esac
 done
@@ -548,12 +555,11 @@ step_patch_bootstrap() {
     # success, so PhotoLab can use the ONNX AI engine (see step user-settings).
     local b
     b="$(appdir)/Microsoft.WindowsAppRuntime.Bootstrap.dll"
-    [[ -f "$b" || -f "$b.orig" ]] || die "Microsoft.WindowsAppRuntime.Bootstrap.dll not found in $(appdir)"
-    [[ -f "$b.orig" ]] || cp "$b" "$b.orig"
+    [[ -f "$b" ]] || die "Microsoft.WindowsAppRuntime.Bootstrap.dll not found in $(appdir)"
     cat > "$WORK/patch_bootstrap.py" <<'PY'
-import struct, sys
-src, dst = sys.argv[1], sys.argv[2]
-data = bytearray(open(src, "rb").read())
+import shutil, struct, sys
+dll = sys.argv[1]
+data = bytearray(open(dll, "rb").read())
 pe = struct.unpack_from("<I", data, 0x3C)[0]
 assert data[pe:pe + 4] == b"PE\0\0"
 nsect = struct.unpack_from("<H", data, pe + 6)[0]
@@ -571,7 +577,7 @@ def off(rva):
     raise ValueError(hex(rva))
 e = off(struct.unpack_from("<I", data, opt + 112)[0])
 _, nnames, funcs, names, ords = struct.unpack_from("<IIIII", data, e + 20)
-done = 0
+done = already = 0
 for i in range(nnames):
     n = off(struct.unpack_from("<I", data, off(names) + 4 * i)[0])
     name = bytes(data[n:data.index(b"\0", n)]).decode()
@@ -580,13 +586,18 @@ for i in range(nnames):
     o = struct.unpack_from("<H", data, off(ords) + 2 * i)[0]
     fo = off(struct.unpack_from("<I", data, off(funcs) + 4 * o)[0])
     patch = b"\xC3" if name == "MddBootstrapShutdown" else b"\x31\xC0\xC3"  # ret / xor eax,eax; ret
+    already += data[fo:fo + len(patch)] == patch
     data[fo:fo + len(patch)] = patch
     done += 1
     print(f"  {name} patched")
 assert done >= 3, "MddBootstrap* exports not found"
-open(dst, "wb").write(data)
+if already == done:
+    print("  already patched")
+    sys.exit(0)
+shutil.copy2(dll, dll + ".orig")  # the current (possibly updated) original
+open(dll, "wb").write(data)
 PY
-    python3 -I "$WORK/patch_bootstrap.py" "$b.orig" "$b"
+    python3 -I "$WORK/patch_bootstrap.py" "$b"
 }
 
 step_patch_codepack() {
@@ -594,8 +605,7 @@ step_patch_codepack() {
     # crash. The call is removed from Microsoft.WindowsAPICodePack.dll (Mono.Cecil).
     local l
     l="$(appdir)/Microsoft.WindowsAPICodePack.dll"
-    [[ -f "$l" || -f "$l.orig" ]] || die "Microsoft.WindowsAPICodePack.dll not found in $(appdir)"
-    [[ -f "$l.orig" ]] || cp "$l" "$l.orig"
+    [[ -f "$l" ]] || die "Microsoft.WindowsAPICodePack.dll not found in $(appdir)"
     local dn="$WORK/dotnet" p="$WORK/cecil-patcher"
     export DOTNET_ROOT="$dn" DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 \
            DOTNET_CLI_HOME="$WORK/dotnet-home" NUGET_PACKAGES="$WORK/nuget"
@@ -610,6 +620,7 @@ step_patch_codepack() {
     fi
     cat > "$p/Program.cs" <<'CS'
 // Usage: cecil-patcher <in.dll> <out.dll> <Full.Type.Name> <Method> : empties a void method.
+// Exit code 3: the method is already empty (nothing written).
 using Mono.Cecil;
 using Mono.Cecil.Cil;
 var resolver = new DefaultAssemblyResolver();
@@ -618,17 +629,64 @@ using var asm = AssemblyDefinition.ReadAssembly(args[0], new ReaderParameters { 
 var type = asm.MainModule.GetType(args[2]) ?? throw new Exception("type not found");
 var method = type.Methods.Single(m => m.Name == args[3]);
 if (method.ReturnType.FullName != "System.Void") throw new Exception("method is not void");
+if (method.Body.Instructions.Count == 1 && method.Body.Instructions[0].OpCode == OpCodes.Ret) {
+    Console.WriteLine($"  {method.FullName} already empty");
+    return 3;
+}
 method.Body.Instructions.Clear();
 method.Body.ExceptionHandlers.Clear();
 method.Body.Variables.Clear();
 method.Body.GetILProcessor().Emit(OpCodes.Ret);
 asm.Write(args[1]);
 Console.WriteLine($"  {method.FullName} emptied");
+return 0;
 CS
-    (cd "$p" && "$dn/dotnet" run -- "$l.orig" "$WORK/Microsoft.WindowsAPICodePack.dll" \
+    local rc=0
+    (cd "$p" && "$dn/dotnet" run -- "$l" "$WORK/Microsoft.WindowsAPICodePack.dll" \
         Microsoft.WindowsAPICodePack.ApplicationServices.ApplicationRestartRecoveryManager \
-        UnregisterApplicationRecovery)
-    cp "$WORK/Microsoft.WindowsAPICodePack.dll" "$l"
+        UnregisterApplicationRecovery) || rc=$?
+    case $rc in
+        0) cp "$l" "$l.orig"  # the current (possibly updated) original
+           cp "$WORK/Microsoft.WindowsAPICodePack.dll" "$l" ;;
+        3) ;;
+        *) die "patching Microsoft.WindowsAPICodePack.dll failed" ;;
+    esac
+}
+
+step_patch_dpi() {
+    # PhotoLab declares per-monitor DPI awareness, and Wine reports 96 dpi per monitor whatever
+    # the prefix's DPI is: PhotoLab stays at 100 %. In the manifest embedded in DxO.PhotoLab.exe,
+    # "system" awareness replaces it, so PhotoLab draws its interface itself at the prefix's DPI
+    # (sharp, no upscaling). The strings are padded to the same length: nothing else moves.
+    local e
+    e="$(appdir)/DxO.PhotoLab.exe"
+    cat > "$WORK/patch_dpi.py" <<'PY'
+import shutil, sys
+exe = sys.argv[1]
+PAIRS = ((b"PerMonitorV2, PerMonitor", b"system", b"</dpiAwareness>"),
+         (b"true/pm", b"true", b"</dpiAware>"))
+d = open(exe, "rb").read()
+olds = [b">" + old + close for old, new, close in PAIRS]
+if all(d.count(o) == 0 for o in olds) and b">system" in d:
+    print("  manifest already patched")
+    sys.exit(0)
+for o in olds:
+    assert d.count(o) == 1, f"{o!r} found {d.count(o)} times in the manifest"
+shutil.copy2(exe, exe + ".orig")  # the current (possibly updated) original
+for (old, new, close), o in zip(PAIRS, olds):
+    d = d.replace(o, b">" + new + b" " * (len(old) - len(new)) + close)
+    print(f"  dpi awareness: {old.decode()} -> {new.decode()}")
+open(exe, "wb").write(d)
+PY
+    python3 -I "$WORK/patch_dpi.py" "$e" || die "DPI manifest patch failed (has PhotoLab's manifest changed?)"
+    if [[ -n "$DXO_DPI" ]]; then
+        [[ "$DXO_DPI" =~ ^[0-9]+$ ]] && (( DXO_DPI >= 96 && DXO_DPI <= 480 )) \
+            || die "DXO_DPI must be a number from 96 to 480"
+        # Wine reads the DPI from both places; they must agree
+        wreg 'HKCU\Control Panel\Desktop' /v LogPixels /t REG_DWORD /d "$DXO_DPI"
+        wreg 'HKLM\System\CurrentControlSet\Hardware Profiles\Current\Software\Fonts' /v LogPixels /t REG_DWORD /d "$DXO_DPI"
+        log "Interface DPI: $DXO_DPI"
+    fi
 }
 
 install_user_config_fixer() {
@@ -665,7 +723,7 @@ def setting(name, value):
             f'        <value>{value}</value>\n      </setting>\n')
 
 def ensure(text, section, name, value, override):
-    if f'<section name="{section}"' not in text:
+    if not re.search(rf'<section\b[^>]*\bname="{re.escape(section)}"', text):
         decl = (f'      <section name="{section}" type="{TYPE}" '
                 f'allowExeDefinition="MachineToLocalUser" requirePermission="false" />\n')
         text = text.replace("    </sectionGroup>", decl + "    </sectionGroup>", 1)
@@ -716,7 +774,7 @@ step_launcher() {
     mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications"
     cat > "$HOME/.local/bin/dxo-photolab" <<EOF
 #!/bin/bash
-# DxO PhotoLab launcher (generated by install-dxo-photolab.sh)
+# DxO PhotoLab launcher (generated by install-dxo-photolab.sh $SCRIPT_VERSION)
 $winepath_line
 export WINEPREFIX="$PREFIX"
 export WINEDEBUG=-all DXVK_LOG_LEVEL=none VKD3D_DEBUG=none
@@ -775,11 +833,13 @@ if [[ -z "$SETUP" ]]; then
                2>/dev/null | head -1 || true)
 fi
 
+log "install-dxo-photolab.sh $SCRIPT_VERSION"
 log "Log: $LOG"
 log "Prefix: $PREFIX"
 log "Installer: ${SETUP:-(not found)}"
 log "Wine: $([[ $USE_SYSTEM_WINE -eq 1 ]] && echo "system" || echo "private copy in $WINE_DIR")"
 log "PhotoLab language: $DXO_LANG"
+log "Interface DPI: ${DXO_DPI:-unchanged}"
 
 if [[ -d "$PREFIX" && ! -d "$MARK" ]]; then
     die "$PREFIX already exists and wasn't created by this script: delete it or use --prefix"
@@ -809,6 +869,7 @@ run_step winml           step_winml
 run_step ui              step_ui
 run_step patch-bootstrap step_patch_bootstrap
 run_step patch-codepack  step_patch_codepack
+run_step patch-dpi       step_patch_dpi
 run_step user-settings   step_user_settings
 if [[ $DO_LAUNCHER -eq 1 ]]; then
     run_step launcher    step_launcher

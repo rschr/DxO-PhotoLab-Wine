@@ -15,6 +15,8 @@ This is a fork of [Furlot/Dxo-Photolab-Wine](https://github.com/Furlot/Dxo-Photo
 
 PhotoLab isn't supported by DxO under Linux. Don't report problems with this setup to DxO.
 
+The script's version is shown by `./install-dxo-photolab.sh --version`, at the top of the log and in the launcher's header comment. Please include it when you report a problem. Releases are tagged `vX.Y.Z`: the major number changes when a new prefix is needed, the minor number with new steps or options, the last number with fixes. See [Changes](#changes).
+
 ## What works
 
 | Feature | State |
@@ -122,8 +124,9 @@ Afterwards, start PhotoLab from the application menu (**DxO PhotoLab 10**, or wh
 | `--skip-system` | Don't touch the system (no `sudo`): the WineHQ repository and the packages must already be there. |
 | `--no-launcher` | Create neither the launcher nor the menu entry. |
 | `--redo a,b,c` | Run finished steps again. |
+| `--version` | Show the script version. |
 
-Versions can be changed with environment variables: `WINE_VERSION` (11.19), `VKD3D_VERSION` (3.0.1), `DXVK_VERSION` (3.1.1) and `DXO_LANG` (from the locale).
+Versions can be changed with environment variables: `WINE_VERSION` (11.19), `VKD3D_VERSION` (3.0.1), `DXVK_VERSION` (3.1.1) and `DXO_LANG` (from the locale). `DXO_DPI` sets the size of PhotoLab's interface (see `patch-dpi`).
 
 Each finished step is marked in `<prefix>/.dxo-install/`. If the script stops, run it again: it resumes where it stopped.
 
@@ -163,6 +166,19 @@ The log is in `~/.cache/dxo-photolab-install/install.log`.
 |---|---|
 | `ui` | GPU acceleration of the WPF interface disabled (otherwise menus are black). ClearType smoothing on. The Selawik font, renamed "Segoe UI", replaces Windows' interface font. |
 | `patch-codepack` | In `Microsoft.WindowsAPICodePack.dll`, `UnregisterApplicationRecovery` no longer does anything: `kernel32!UnregisterApplicationRecoveryCallback` doesn't exist in Wine, and PhotoLab crashed on exit. The change is made with Mono.Cecil, using a .NET 8 SDK downloaded into the cache. The original is kept as `.orig`. |
+| `patch-dpi` | In the manifest embedded in `DxO.PhotoLab.exe`, DPI awareness "per monitor" becomes "system". The original is kept as `.orig`. With `DXO_DPI` set, the DPI is written to both places Wine reads it from (`HKCU\Control Panel\Desktop` and `HKLM\System\CurrentControlSet\Hardware Profiles\Current\Software\Fonts`, value `LogPixels`). See below. |
+
+#### Interface size (`patch-dpi`)
+
+PhotoLab declares per-monitor DPI awareness. Wine has no per-monitor DPI and reports 96 dpi for every screen, whatever DPI is set in `winecfg`. So PhotoLab stays at 100 %: only the splash screen, shown before PhotoLab sets its DPI mode, gets larger. With "system" awareness, PhotoLab uses the prefix's DPI and draws its interface at that size itself, so it stays sharp. (Forcing it to "DPI-unaware" in Wine would make it larger too, but by upscaling the whole window, image preview included, which blurs it.)
+
+The DPI applies to the whole prefix, so all screens get the same size. To set or change it (96 = 100 %, 120 = 125 %, 144 = 150 %, 192 = 200 %):
+
+```bash
+DXO_DPI=144 ./install-dxo-photolab.sh --skip-system --redo patch-dpi
+```
+
+Without `DXO_DPI`, the step only edits the manifest and leaves the DPI as it is (Wine's default is 96).
 
 ### Launcher `~/.local/bin/dxo-photolab`
 
@@ -179,11 +195,11 @@ The menu entry uses PhotoLab's own icon and `StartupWMClass=dxo.photolab.exe`, s
 
 ## Updates
 
-**PhotoLab:** the update's installer replaces the patched files. Run the script again:
+**PhotoLab:** the update's installer replaces the patched files. Run the script again. The patch steps recognise a file they've already patched and leave it alone; an updated file becomes the new `.orig` before it's patched.
 
 ```bash
 ./install-dxo-photolab.sh --skip-system --setup ~/Downloads/DxO_PhotoLab10_Setup.exe \
-    --redo photolab,gpu-dxcore,winml,patch-bootstrap,patch-codepack,user-settings,launcher
+    --redo photolab,gpu-dxcore,winml,patch-bootstrap,patch-codepack,patch-dpi,user-settings,launcher
 ```
 
 **Wine:** with the private copy, system Wine updates don't affect PhotoLab. With `--system-wine`, Wine is held at 11.19; if you release it and the notification "GPU acceleration disabled" appears, the new Wine is no longer compatible with `patch_dxcore.py`.
@@ -208,6 +224,17 @@ rm -f ~/.local/bin/dxo-photolab ~/.local/share/applications/dxo-photolab.desktop
     ~/.local/share/icons/hicolor/256x256/apps/dxo-photolab.png
 # optional, with --system-wine: sudo apt-mark unhold winehq-staging wine-staging
 ```
+
+## Changes
+
+### 1.0.0 (2026-12-20)
+
+First versioned release of this fork.
+
+- New step `patch-dpi` and variable `DXO_DPI`: PhotoLab's interface follows the prefix's DPI.
+- `patch-bootstrap`, `patch-codepack`, `patch-dpi`: already patched files are left alone, and an updated file becomes the new `.orig` before it's patched.
+- `fix-user-config.py`: finds a section declaration whatever its attribute order, so a `user.config` from Windows no longer gets a duplicate declaration (PhotoLab hung on the splash screen).
+- `--version`; the version is logged and written into the launcher.
 
 ## About this fork
 
