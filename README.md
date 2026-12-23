@@ -214,22 +214,6 @@ The menu entry uses PhotoLab's own icon and `StartupWMClass=dxo.photolab.exe`, s
 | Images stuck on "Loading, please wait..." | Prefix installed before this fix: `./install-dxo-photolab.sh --skip-system --redo vcrun2022`. |
 | Installation fails (PhotoLab 10) | Look for "MSI action left active" warnings in the log, and in `~/.cache/dxo-photolab-install/setup-extract/msi.log`. |
 | Wine processes stuck | `PATH=~/.local/share/dxo-photolab/wine-11.19/bin:$PATH WINEPREFIX=~/.wine-dxo wineserver -k` |
-| Activation lost after a reboot: empty activation dialog, "License does not belong to this device" in `DxO.PhotoLab.txt` | The `Host ID` in the log has changed: a drive letter appeared or disappeared. See [Activation and drive letters](#activation-and-drive-letters). |
-
-### Activation and drive letters
-
-PhotoLab's licence is bound to a hardware ID (logged as `Host ID` in `DxO.PhotoLab.txt`). Among other things, it depends on the drives Wine shows. If a drive letter appears or disappears, the ID changes and PhotoLab asks to be activated again.
-
-Wine gives disk devices it finds, such as an SD card reader, a drive letter of their own: `dosdevices/d::` points to the device, `d:` to its mount point. Wine reuses that letter at every start, and when the device has no medium, it removes `d:`, even if you've pointed `d:` to a folder yourself, for example a Windows data partition. With a card in the reader, the drive is there; without one, it's gone, and so is the activation.
-
-To keep a letter for your own folder, give the device another letter. With PhotoLab closed (here for D:):
-
-```bash
-PATH=~/.local/share/dxo-photolab/wine-11.19/bin:$PATH WINEPREFIX=~/.wine-dxo wineserver -k
-cd ~/.wine-dxo/dosdevices && rm d:: && ln -sfn /path/to/your/folder d:
-```
-
-At the next start, Wine gives the device the next free letter (`e::`), and `d:` stays. Check that the `Host ID` in the log stays the same over a reboot before activating.
 
 ## Uninstalling
 
@@ -242,10 +226,6 @@ rm -f ~/.local/bin/dxo-photolab ~/.local/share/applications/dxo-photolab.desktop
 ```
 
 ## Changes
-
-### Unreleased
-
-- README: activation lost because of a changing drive letter (Troubleshooting).
 
 ### 1.0.0 (2026-12-20)
 
