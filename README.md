@@ -25,7 +25,8 @@ The script's version is shown by `./install-dxo-photolab.sh --version`, at the t
 | Displaying, editing and exporting RAW files | ✅ |
 | AI acceleration on the GPU (ONNX Runtime + DirectML) and OpenCL | ✅ |
 | What's-new popup (WebView2) | ✅ |
-| "The current device's ICC profile is invalid" at start | ⚠️ harmless: click OK (PhotoLab uses sRGB) |
+| Licence stays activated with several disks | ✅ (see [Activation and disks](#activation-and-disks)) |
+| Display colour profile | ⚠️ sRGB by default, one profile for all screens (see [Display colour profile](#display-colour-profile-patch-mscms)). With `--system-wine`, "The current device's ICC profile is invalid" appears at start: harmless, click OK. |
 | PhotoLab 10.4: AI masks, DeepPRIME 3 and XD3 on the GPU | ✅ (see [Speed](#speed) and [Laptops with two GPUs](#laptops-with-two-gpus)) |
 
 ### Speed
@@ -167,6 +168,7 @@ The log is in `~/.cache/dxo-photolab-install/install.log`.
 | `ui` | GPU acceleration of the WPF interface disabled (otherwise menus are black). ClearType smoothing on. The Selawik font, renamed "Segoe UI", replaces Windows' interface font. |
 | `patch-codepack` | In `Microsoft.WindowsAPICodePack.dll`, `UnregisterApplicationRecovery` no longer does anything: `kernel32!UnregisterApplicationRecoveryCallback` doesn't exist in Wine, and PhotoLab crashed on exit. The change is made with Mono.Cecil, using a .NET 8 SDK downloaded into the cache. The original is kept as `.orig`. |
 | `patch-dpi` | In the manifest embedded in `DxO.PhotoLab.exe`, DPI awareness "per monitor" becomes "system". The original is kept as `.orig`. With `DXO_DPI` set, the DPI is written to both places Wine reads it from (`HKCU\Control Panel\Desktop` and `HKLM\System\CurrentControlSet\Hardware Profiles\Current\Software\Fonts`, value `LogPixels`). See below. |
+| `patch-mscms` | In the private Wine's `mscms.dll`, the three functions PhotoLab uses to find the display's colour profile (`WcsGetUsePerUserProfiles`, `WcsGetDefaultColorProfileSize`, `WcsGetDefaultColorProfile`) name the file `DxO Display.icm`. Wine doesn't implement them, and PhotoLab reported an invalid ICC profile at every start. The original is kept as `.orig`. Not with `--system-wine`. See below. |
 
 #### Interface size (`patch-dpi`)
 
@@ -180,6 +182,16 @@ DXO_DPI=144 ./install-dxo-photolab.sh --skip-system --redo patch-dpi
 
 Without `DXO_DPI`, the step only edits the manifest and leaves the DPI as it is (Wine's default is 96).
 
+#### Display colour profile (`patch-mscms`)
+
+`DxO Display.icm` starts as a copy of Wine's sRGB profile. That fits screens with roughly the sRGB colour range. On a wide-gamut screen, colours look too saturated with it. If you have a profile for your screen, for example one made with DisplayCAL, copy it over this file and restart PhotoLab:
+
+```bash
+cp my-display.icc ~/.wine-dxo/drive_c/windows/system32/spool/drivers/color/"DxO Display.icm"
+```
+
+The profile applies to all screens. Don't do this if your desktop already converts the whole screen's colours with that profile, or they are corrected twice. The script never overwrites an existing `DxO Display.icm`.
+
 ### Launcher `~/.local/bin/dxo-photolab`
 
 | Setting | Reason |
@@ -190,10 +202,27 @@ Without `DXO_DPI`, the step only edits the manifest and leaves the DPI as it is 
 | `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox --disable-gpu --disable-gpu-compositing"` | WebView2's browser crashes under Wine without these options. |
 | `fix-user-config.py` | Sets `UseWindowsMLAccelerationWhenAvailable=False` again at every start. |
 | `dxcore.dll` check | If Wine changed, the launcher redoes the patched copy. If the patch no longer applies, it removes it and shows a notification: PhotoLab then uses the CPU. |
+| `pin-disk.py` | With several disks, makes Wine report the one `C:` is really on, so the licence stays activated. See below. |
+
+#### Activation and disks
+
+PhotoLab's licence is bound to an ID (logged as `Host ID` in `DxO.PhotoLab.txt`) that contains the serial number of `C:`'s disk. Wine 11.19 doesn't determine that disk correctly: `C:` gets the serial of whichever fixed disk with a mounted partition Wine processed last. With several such disks the serial can change, and PhotoLab asks to be activated again ("License does not belong to this device" in the log).
+
+Before each start, `pin-disk.py` sends a UDisks change signal, without any actual change, for the partition the prefix is on. Wine then processes that disk last. The script checks what Wine reports, and if it is still another disk, the launcher shows a message instead of starting PhotoLab. This needs no root rights and takes a few seconds. With only one fixed disk, it does nothing. If the prefix is on an encrypted or LVM volume, another mounted partition on the same disk is used, or, if there is none, always the same one of the others.
+
+Always start PhotoLab with the launcher or its menu entry. `DXO_SKIP_DISK_CHECK=1 dxo-photolab` starts it without this check.
 
 The menu entry uses PhotoLab's own icon and `StartupWMClass=dxo.photolab.exe`, so the panel groups PhotoLab's windows under a pinned launcher.
 
 ## Updates
+
+**This script, from 1.0.0:** run the new version once. It adds the step `patch-mscms` and renews the launcher:
+
+```bash
+./install-dxo-photolab.sh --skip-system --redo launcher
+```
+
+If you have several disks, PhotoLab may ask to be activated **one more time** afterwards, if it was last activated while Wine reported the wrong disk. If you have no activation left, free the old one in your DxO account first.
 
 **PhotoLab:** the update's installer replaces the patched files. Run the script again. The patch steps recognise a file they've already patched and leave it alone; an updated file becomes the new `.orig` before it's patched.
 
@@ -211,6 +240,8 @@ The menu entry uses PhotoLab's own icon and `StartupWMClass=dxo.photolab.exe`, s
 | Error in PhotoLab | `~/.wine-dxo/drive_c/users/$USER/AppData/Local/DxO/DxO PhotoLab */Logs/DxO.PhotoLab.txt` |
 | Export hangs | Same folder, `DopCor.txt`. Check `which ntlm_auth` (package `winbind`). If `DxO.PhotoLab.txt` contains "Unable to contact DopCor instance" and `klist` shows a ticket: launcher made before this fix, `./install-dxo-photolab.sh --skip-system --redo launcher`. |
 | GPU missing from the preferences | Check that `dxcore.dll` is in PhotoLab's folder, then `./install-dxo-photolab.sh --skip-system --redo gpu-dxcore`. |
+| PhotoLab asks to be activated again; "License does not belong to this device" in `DxO.PhotoLab.txt` | See [Activation and disks](#activation-and-disks). With a launcher made before 1.1.0: `./install-dxo-photolab.sh --skip-system --redo launcher`. |
+| "The current device's ICC profile is invalid" at start | `./install-dxo-photolab.sh --skip-system --redo patch-mscms` (not with `--system-wine`). If you replaced `DxO Display.icm`, PhotoLab doesn't accept that file: delete it and run the same command. |
 | Images stuck on "Loading, please wait..." | Prefix installed before this fix: `./install-dxo-photolab.sh --skip-system --redo vcrun2022`. |
 | Installation fails (PhotoLab 10) | Look for "MSI action left active" warnings in the log, and in `~/.cache/dxo-photolab-install/setup-extract/msi.log`. |
 | Wine processes stuck | `PATH=~/.local/share/dxo-photolab/wine-11.19/bin:$PATH WINEPREFIX=~/.wine-dxo wineserver -k` |
@@ -226,6 +257,13 @@ rm -f ~/.local/bin/dxo-photolab ~/.local/share/applications/dxo-photolab.desktop
 ```
 
 ## Changes
+
+### 1.1.0 (2026-12-24)
+
+**If you have several disks, PhotoLab may ask to be activated one more time after this update.** See [Updates](#updates).
+
+- Launcher: with several disks, the licence no longer gets lost because Wine reports a different disk for `C:` (`pin-disk.py`).
+- New step `patch-mscms`: no more "The current device's ICC profile is invalid" at start, and your own display profile can be used.
 
 ### 1.0.0 (2026-12-20)
 

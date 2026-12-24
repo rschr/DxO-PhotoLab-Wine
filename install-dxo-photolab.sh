@@ -10,7 +10,7 @@
 set -euo pipefail
 
 # ---------------------------------------------------------------- versions
-SCRIPT_VERSION="1.0.0"
+SCRIPT_VERSION="1.1.0"
 default_lang() {  # PhotoLab UI language from the desktop locale; anything else -> en-US
     case "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" in
         de*) echo de-DE ;; fr*) echo fr-FR ;; es*) echo es-ES ;;
@@ -38,7 +38,7 @@ LIBDIR="$HOME/.local/share/dxo-photolab"
 WINE_DIR=""
 
 STEPS=(prefix dotnet48 vcrun2022 winetricks-misc photolab webview2 dxvk-vkd3d gpu-dxcore winml ui
-       patch-bootstrap patch-codepack patch-dpi user-settings launcher)
+       patch-bootstrap patch-codepack patch-dpi patch-mscms user-settings launcher)
 
 usage() {
     cat <<EOF
@@ -222,6 +222,7 @@ install_local_wine() {
     rm -rf "$WINE_DIR"; mkdir -p "$(dirname "$WINE_DIR")"
     mv "$d/root/opt/wine-staging" "$WINE_DIR"
     rm -rf "$d"
+    rm -f "$MARK/patch-mscms.done"  # a fresh copy is unpatched
     grep -q "^wine-$WINE_VERSION\b" <<< "$("$WINE_DIR/bin/wine" --version 2>/dev/null || true)" \
         || die "private Wine doesn't run or reports the wrong version (try --system-wine)"
 }
@@ -689,6 +690,177 @@ PY
     fi
 }
 
+step_patch_mscms() {
+    # PhotoLab asks for the display's colour profile through three WCS functions that Wine doesn't
+    # implement -> "The current device's ICC profile is invalid" at every start. In the private
+    # Wine's mscms.dll, they are made to name one file, "DxO Display.icm" (sRGB unless replaced).
+    if [[ $USE_SYSTEM_WINE -eq 1 ]]; then
+        log "  skipped with --system-wine (only the private Wine is patched; the ICC warning is harmless)"
+        return 0
+    fi
+    local color="$PREFIX/drive_c/windows/system32/spool/drivers/color" srgb
+    if [[ ! -e "$color/DxO Display.icm" ]]; then
+        srgb=$(find "$color" -maxdepth 1 -iname 'srgb color space profile.icm' 2>/dev/null | head -1)
+        [[ -n "$srgb" ]] || { warn "Wine's sRGB profile not found in $color: ICC warning not fixed"; return 0; }
+        cp "$srgb" "$color/DxO Display.icm"
+    fi
+    cat > "$WORK/patch_mscms.py" <<'PY'
+import os, shutil, struct, sys
+dll = sys.argv[1]
+d = bytearray(open(dll, "rb").read())
+pe = struct.unpack_from("<I", d, 0x3C)[0]
+assert d[pe:pe + 4] == b"PE\0\0"
+nsect = struct.unpack_from("<H", d, pe + 6)[0]
+opt = pe + 24
+assert struct.unpack_from("<H", d, opt)[0] == 0x20B, "PE32+ expected"
+sect = opt + struct.unpack_from("<H", d, pe + 20)[0]
+sections = [struct.unpack_from("<IIII", d, sect + 40 * i + 8) for i in range(nsect)]
+def off(rva):
+    for vsize, vaddr, rawsize, rawptr in sections:
+        if vaddr <= rva < vaddr + max(vsize, rawsize):
+            return rawptr + rva - vaddr
+    raise ValueError(hex(rva))
+e = off(struct.unpack_from("<I", d, opt + 112)[0])
+_, nnames, funcs, names, ords = struct.unpack_from("<IIIII", d, e + 20)
+exports = {}
+for i in range(nnames):
+    n = off(struct.unpack_from("<I", d, off(names) + 4 * i)[0])
+    o = struct.unpack_from("<H", d, off(ords) + 2 * i)[0]
+    exports[bytes(d[n:d.index(b"\0", n)]).decode()] = struct.unpack_from("<I", d, off(funcs) + 4 * o)[0]
+pdata, psize = struct.unpack_from("<II", d, opt + 112 + 8 * 3)
+sizes = {}
+for i in range(psize // 12):
+    begin, end = struct.unpack_from("<II", d, off(pdata) + 12 * i)
+    sizes[begin] = end - begin
+
+NAME = "DxO Display.icm\0".encode("utf-16-le")
+N = bytes([len(NAME)])
+CODE = {
+    # *per_user = FALSE; return TRUE
+    "WcsGetUsePerUserProfiles": bytes.fromhex("41c70000000000 b801000000 c3"),
+    # *size = sizeof(name); return TRUE
+    "WcsGetDefaultColorProfileSize": bytes.fromhex("488b442430 c700") + N + bytes.fromhex("000000 b801000000 c3"),
+    # if (size < sizeof(name)) return FALSE; copy the name; return TRUE
+    "WcsGetDefaultColorProfile": bytes.fromhex("817c2430") + N + bytes.fromhex("000000"
+        "7228"              # jb fail
+        "4c8b442438"        # mov r8,[rsp+0x38]
+        "488d151f000000"    # lea rdx,[rip+name]
+        "31c9"              # xor ecx,ecx
+        "0fb7040a"          # loop: movzx eax,word ptr [rdx+rcx]
+        "6641890408"        # mov [r8+rcx],ax
+        "83c102"            # add ecx,2
+        "81f9") + N + bytes.fromhex("000000"
+        "72ec"              # jb loop
+        "b801000000 c3"
+        "31c0 c3") + NAME,  # fail
+}
+todo = [n for n, c in CODE.items() if d[off(exports[n]):off(exports[n]) + len(c)] != c]
+if not todo:
+    print("  already patched")
+    sys.exit(0)
+for n in todo:
+    o, size = off(exports[n]), sizes.get(exports[n], 0)
+    # the stub must be Wine's: it only sets ERROR_CALL_NOT_IMPLEMENTED (mov dword ptr [rax+0x68],0x78)
+    assert bytes.fromhex("c7406878000000") in d[o:o + min(size, 0x60)], f"{n} is not the expected stub"
+    assert len(CODE[n]) <= size, f"{n}: only {size} bytes"
+    d[o:o + len(CODE[n])] = CODE[n]
+    print(f"  {n} patched")
+shutil.copy2(dll, dll + ".orig")
+open(dll + ".new", "wb").write(d)
+shutil.copymode(dll, dll + ".new")
+os.replace(dll + ".new", dll)
+PY
+    python3 -I "$WORK/patch_mscms.py" "$WINE_DIR/lib/wine/x86_64-windows/mscms.dll" \
+        || warn "mscms.dll not patched (different Wine build?): PhotoLab will show a harmless ICC warning at start"
+}
+
+install_disk_pinner() {
+    cat > "$LIBDIR/pin-disk.py" <<'PY'
+"""Make Wine report the disk C: is really on (run at every start, before PhotoLab).
+
+DxO's licence ID contains the serial number of C:'s disk. Wine 11.19 gives C: the serial of the
+fixed disk with a mounted partition it processed last (mountmgr.sys compares st_rdev of mount
+points, which is 0 for every directory). With several disks, the ID can change, and PhotoLab
+asks to be activated again.
+
+Wine processes a partition again when UDisks reports a change for it. So this script sends such a
+signal, without any actual change, for a partition on the prefix's disk, then checks the result.
+With only one possible disk there is nothing to do.
+
+Usage: pin-disk.py <WINEPREFIX>     exit code 1: Wine still reports another disk
+"""
+import json, subprocess, sys, time
+
+UD = "/org/freedesktop/UDisks2"
+
+def run(*cmd, timeout=20):
+    try:
+        return subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, timeout=timeout).stdout.decode(errors="replace")
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+def path(value):  # UDisks gives paths as byte arrays ending in 0
+    return bytes(value).rstrip(b"\0").decode(errors="replace") if isinstance(value, list) else str(value)
+
+def skip(reason):
+    print("disk check skipped:", reason, file=sys.stderr)
+    sys.exit(0)
+
+try:
+    objects = json.loads(run("busctl", "--system", "--json=short", "call", "org.freedesktop.UDisks2", UD,
+                             "org.freedesktop.DBus.ObjectManager", "GetManagedObjects"))["data"][0]
+except (ValueError, KeyError, IndexError, TypeError):
+    skip("no answer from UDisks")
+
+def prop(obj, iface, name, default):
+    return objects.get(obj, {}).get("org.freedesktop.UDisks2." + iface, {}).get(name, {}).get("data", default)
+
+nodes, candidates = {}, {}   # device node -> object; object -> disk ID as reported by Wine
+for obj in objects:
+    if not obj.startswith(UD + "/block_devices/"):
+        continue
+    for p in [prop(obj, "Block", "Device", []), *prop(obj, "Block", "Symlinks", [])]:
+        nodes[path(p)] = obj
+    drive = prop(obj, "Block", "Drive", "/")
+    ident = prop(drive, "Drive", "Id", "")
+    if ident and prop(obj, "Block", "IdUUID", "") and prop(obj, "Filesystem", "MountPoints", []) \
+            and not prop(drive, "Drive", "Removable", False):
+        candidates[obj] = ident
+if len(set(candidates.values())) < 2:
+    sys.exit(0)
+
+# the prefix's own partition; if it is encrypted or on LVM, another one on the same disk;
+# otherwise at least always the same one
+source = run("findmnt", "-n", "-o", "SOURCE", "-T", sys.argv[1]).split("[")[0].strip()
+target = nodes.get(source)
+if target not in candidates:
+    disks = [l.split()[0] for l in run("lsblk", "-s", "-n", "-r", "-o", "NAME,TYPE", source).splitlines()
+             if l.split()[1:] == ["disk"]] if source.startswith("/dev/") else []
+    drives = {prop(nodes.get("/dev/" + n, ""), "Block", "Drive", "") for n in disks}
+    same = sorted(o for o in candidates if prop(o, "Block", "Drive", "/") in drives)
+    target = same[0] if same else min(candidates, key=lambda o: (candidates[o], o))
+want = "".join(candidates[target].split())
+
+run("wineserver", "-p15")   # keep this Wine session alive until PhotoLab has started in it
+run("wine", "wmic", "diskdrive", "get", "index", timeout=90)   # start it
+seen = ""
+for _ in range(5):
+    run("busctl", "--system", "emit", target, "org.freedesktop.DBus.Properties", "PropertiesChanged",
+        "sa{sv}as", "org.freedesktop.UDisks2.Block", "0", "0")
+    time.sleep(1)
+    rows = ["".join(l.split()) for l in run("wine", "wmic", "diskdrive", "get", "serialnumber", timeout=30).splitlines()]
+    rows = [r for r in rows if r][1:]   # without the header; the first disk is C:
+    seen = rows[0] if rows else ""
+    if seen == want:
+        sys.exit(0)
+if not seen:
+    skip("Wine didn't answer")
+print(f"C: should be on {want}, but Wine reports {seen}", file=sys.stderr)
+sys.exit(1)
+PY
+}
+
 install_user_config_fixer() {
     cat > "$LIBDIR/fix-user-config.py" <<'PY'
 """Enforces PhotoLab user settings needed under Wine (run at every start).
@@ -764,6 +936,7 @@ step_user_settings() {
 step_launcher() {
     install_user_config_fixer
     install_dxcore_patcher
+    install_disk_pinner
     local vk="" winepath_line="" name
     if [[ -f /usr/share/vulkan/icd.d/nvidia_icd.json ]]; then
         # otherwise llvmpipe (software GPU) is seen first and used as the "WARP" device by the AI engine
@@ -797,6 +970,18 @@ if [ -f "\$SRC" ] && [ "\$(sha256sum < "\$SRC")" != "\$(cat "$LIBDIR/dxcore.src.
         rm -f "\$APP/dxcore.dll" "\$APP/dxcore.dll.new"
         notify-send "DxO PhotoLab" "Wine changed: GPU acceleration disabled (run install-dxo-photolab.sh --redo gpu-dxcore)" 2>/dev/null || true
     fi
+fi
+# Several disks: make Wine report the one C: is on, or PhotoLab's licence ID can change.
+if [ -z "\$DXO_SKIP_DISK_CHECK" ] && ! MSG="\$(python3 -I "$LIBDIR/pin-disk.py" "\$WINEPREFIX" 2>&1)"; then
+    MSG="PhotoLab was not started, because it would ask to be activated again.
+
+\$MSG
+
+Try again, or start it anyway with: DXO_SKIP_DISK_CHECK=1 dxo-photolab"
+    printf '%s\n' "\$MSG" >&2
+    zenity --error --no-markup --width=520 --title="DxO PhotoLab" --text="\$MSG" 2>/dev/null \\
+        || notify-send -u critical "DxO PhotoLab" "\$MSG" 2>/dev/null || true
+    exit 1
 fi
 cd "\$APP" && exec wine DxO.PhotoLab.exe "\$@"
 EOF
@@ -870,6 +1055,7 @@ run_step ui              step_ui
 run_step patch-bootstrap step_patch_bootstrap
 run_step patch-codepack  step_patch_codepack
 run_step patch-dpi       step_patch_dpi
+run_step patch-mscms     step_patch_mscms
 run_step user-settings   step_user_settings
 if [[ $DO_LAUNCHER -eq 1 ]]; then
     run_step launcher    step_launcher
