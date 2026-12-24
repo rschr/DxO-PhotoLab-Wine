@@ -24,7 +24,7 @@ The script's version is shown by `./install-dxo-photolab.sh --version`, at the t
 | Installation, start, user interface | ✅ |
 | Displaying, editing and exporting RAW files | ✅ |
 | AI acceleration on the GPU (ONNX Runtime + DirectML) and OpenCL | ✅ |
-| What's-new popup (WebView2) | ✅ |
+| "DxO Hub" window (news and tips, WebView2) | ⚠️ works, but can stay blank when first opened: close it and open it again from the menu |
 | Licence stays activated with several disks | ✅ (see [Activation and disks](#activation-and-disks)) |
 | Display colour profile | ⚠️ sRGB by default, one profile for all screens (see [Display colour profile](#display-colour-profile-patch-mscms)). With `--system-wine`, "The current device's ICC profile is invalid" appears at start: harmless, click OK. |
 | PhotoLab 10.4: AI masks, DeepPRIME 3 and XD3 on the GPU | ✅ (see [Speed](#speed) and [Laptops with two GPUs](#laptops-with-two-gpus)) |
