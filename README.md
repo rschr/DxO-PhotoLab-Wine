@@ -104,9 +104,12 @@ sudo apt update
 
 ## Installation
 
-Run the script in a **real terminal**, because `sudo` must be able to ask for the password:
+Download [`install-dxo-photolab.sh`](https://github.com/rschr/DxO-PhotoLab-Wine/releases/latest/download/install-dxo-photolab.sh) from the latest release, or clone this repository.
+
+Run the script in a **real terminal**, because `sudo` must be able to ask for the password. In the folder with the script:
 
 ```bash
+chmod +x install-dxo-photolab.sh   # needed once after a download
 ./install-dxo-photolab.sh --setup ~/Downloads/DxO_PhotoLab10_Setup.exe
 ```
 
@@ -216,9 +219,10 @@ The menu entry uses PhotoLab's own icon and `StartupWMClass=dxo.photolab.exe`, s
 
 ## Updates
 
-**This script, from 1.0.0:** run the new version once. It adds the step `patch-mscms` and renews the launcher:
+**This script, from 1.0.0:** [download](https://github.com/rschr/DxO-PhotoLab-Wine/releases/latest/download/install-dxo-photolab.sh) the new version, close PhotoLab and run it once. It adds the step `patch-mscms` and renews the launcher:
 
 ```bash
+chmod +x install-dxo-photolab.sh
 ./install-dxo-photolab.sh --skip-system --redo launcher
 ```
 
