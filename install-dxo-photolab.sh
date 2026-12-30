@@ -5,6 +5,7 @@
 # This fork tested: Linux Mint 27, RTX 4060 Laptop GPU (hybrid with AMD), PhotoLab 10.4.
 # README.md explains every step.
 #
+# AMD tested: Kubuntu 26.04, Radeon RX 9070 XT next to a Ryzen's integrated GPU, PhotoLab 10.4.
 # The script resumes where it stopped: each finished step is marked in
 # <prefix>/.dxo-install/. Use --redo to run steps again.
 set -euo pipefail
@@ -25,6 +26,7 @@ FONTTOOLS_VERSION="4.55.3"
 CECIL_VERSION="0.11.6"
 DXO_LANG="${DXO_LANG:-$(default_lang)}"
 DXO_DPI="${DXO_DPI:-}"                  # interface DPI (96 = 100 %, 144 = 150 %); unset: unchanged
+DXO_UI_GPU="${DXO_UI_GPU:-auto}"        # interface drawn on the GPU: 1, 0, auto (AMD only)
 
 # ---------------------------------------------------------------- options
 PREFIX="$HOME/.wine-dxo"
@@ -38,7 +40,7 @@ LIBDIR="$HOME/.local/share/dxo-photolab"
 WINE_DIR=""
 
 STEPS=(prefix dotnet48 vcrun2022 winetricks-misc photolab webview2 dxvk-vkd3d gpu-dxcore winml ui
-       patch-bootstrap patch-codepack patch-dpi patch-mscms user-settings launcher)
+       gpu-ui tahoma multimon patch-bootstrap patch-codepack patch-dpi patch-mscms user-settings launcher)
 
 usage() {
     cat <<EOF
@@ -62,7 +64,8 @@ Usage: $0 [options]
 
 Variables: WINE_VERSION ($WINE_VERSION), VKD3D_VERSION ($VKD3D_VERSION),
            DXVK_VERSION ($DXVK_VERSION), DXO_LANG ($DXO_LANG),
-           DXO_DPI (${DXO_DPI:-unset}: interface DPI, e.g. 144 for 150 %)
+           DXO_DPI (${DXO_DPI:-unset}: interface DPI, e.g. 144 for 150 %),
+           DXO_UI_GPU ($DXO_UI_GPU: draw the interface on the GPU, 1, 0 or auto = AMD only)
 EOF
 }
 
@@ -93,6 +96,8 @@ warn() { printf '\033[1;33m[dxo] WARNING:\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31m[dxo] ERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 
 export WINEPREFIX="$PREFIX" WINEARCH=win64 WINEDEBUG=-all
+# Wine must not create its own menu entry for PhotoLab: it would bypass the launcher
+export WINEDLLOVERRIDES="winemenubuilder.exe=d${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
 MARK="$PREFIX/.dxo-install"
 
 winpath() { winepath -w "$1" 2>/dev/null; }
@@ -148,6 +153,26 @@ winehq_installed() {  # true if any WineHQ Wine package is installed (provides W
         wine-stable wine-staging wine-devel 2>/dev/null || true)"
 }
 
+amd_gpu() {  # "vendor:device MiB" of the AMD card with the most video memory (dedicated before integrated)
+    local dev id best="" max=0 mem
+    for dev in "${DXO_SYSFS:-/sys/class/drm}"/card[0-9]*/device; do
+        [[ -r "$dev/vendor" && -r "$dev/device" && -r "$dev/mem_info_vram_total" ]] || continue
+        [[ "$(<"$dev/vendor")" == 0x1002 ]] || continue
+        mem=$(( $(<"$dev/mem_info_vram_total") / 1048576 ))
+        id=$(<"$dev/device")
+        if (( mem > max )); then max=$mem; best="1002:${id#0x}"; fi
+    done
+    [[ -n "$best" ]] && printf '%s %s\n' "$best" "$max"
+}
+
+amd_icd() {  # 64-bit manifest of Mesa's AMD Vulkan driver (its name depends on the Mesa packaging)
+    local f
+    for f in "${DXO_ICD_DIR:-/usr/share/vulkan/icd.d}"/radeon_icd{,.x86_64}.json; do
+        [[ -f "$f" ]] && { printf '%s\n' "$f"; return 0; }
+    done
+    return 1
+}
+
 # ---------------------------------------------------------------- steps
 
 step_system() {
@@ -166,7 +191,11 @@ step_system() {
         log "  WineHQ repository already configured"
     else
         sudo mkdir -pm755 /etc/apt/keyrings
-        sudo curl -fsSL -o /etc/apt/keyrings/winehq-archive.key https://dl.winehq.org/wine-builds/winehq.key
+        # apt ignores a text (armoured) key named .key ("unsupported filetype"): store it as binary
+        command -v gpg >/dev/null || "${apt[@]}" install gpg </dev/null
+        fetch https://dl.winehq.org/wine-builds/winehq.key "$WORK/winehq.asc"
+        gpg --batch --yes --dearmor -o "$WORK/winehq.gpg" "$WORK/winehq.asc"
+        sudo install -m644 "$WORK/winehq.gpg" /etc/apt/keyrings/winehq-archive.key
         sudo curl -fsSL -o "/etc/apt/sources.list.d/winehq-$codename.sources" \
             "https://dl.winehq.org/wine-builds/ubuntu/dists/$codename/winehq-$codename.sources"
     fi
@@ -189,6 +218,11 @@ step_system() {
     fi
     # winbind: ntlm_auth, needed for PhotoLab to talk to its export engine (WCF)
     "${apt[@]}" install winbind cabextract 7zip zstd unzip curl binutils python3-venv </dev/null
+    # ntsync: Windows synchronisation in the kernel, used by Wine when /dev/ntsync exists
+    if [[ ! -e /dev/ntsync ]] && sudo modprobe ntsync 2>/dev/null; then
+        echo ntsync | sudo tee /etc/modules-load.d/ntsync.conf >/dev/null
+        log "  ntsync enabled"
+    fi
 }
 
 install_local_wine() {
@@ -222,7 +256,7 @@ install_local_wine() {
     rm -rf "$WINE_DIR"; mkdir -p "$(dirname "$WINE_DIR")"
     mv "$d/root/opt/wine-staging" "$WINE_DIR"
     rm -rf "$d"
-    rm -f "$MARK/patch-mscms.done"  # a fresh copy is unpatched
+    rm -f "$MARK/patch-mscms.done" "$MARK/gpu-ui.done"  # a fresh copy is unpatched
     grep -q "^wine-$WINE_VERSION\b" <<< "$("$WINE_DIR/bin/wine" --version 2>/dev/null || true)" \
         || die "private Wine doesn't run or reports the wrong version (try --system-wine)"
 }
@@ -238,7 +272,8 @@ check_tools() {
 }
 
 step_prefix() {
-    wineboot -u
+    # no question about Wine-Mono/Gecko: the real .NET 4.8 is installed next
+    WINEDLLOVERRIDES="mscoree=d;mshtml=d;$WINEDLLOVERRIDES" wineboot -u
     wwait
 }
 
@@ -476,6 +511,7 @@ step_gpu_dxcore() {
     wreg 'HKCU\Software\Wine\DllOverrides' /v dxcore /t REG_SZ /d native,builtin
     # video memory reported by wined3d/DXCore (otherwise Wine reports ~165 MB)
     vram=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -1 || true)
+    [[ "$vram" =~ ^[0-9]+$ ]] || { vram=$(amd_gpu || true); vram=${vram##* }; }
     [[ "$vram" =~ ^[0-9]+$ ]] || vram=8192
     log "  reported video memory: $vram MB"
     wreg 'HKCU\Software\Wine\Direct3D' /v VideoMemorySize /t REG_SZ /d "$vram"
@@ -506,8 +542,6 @@ step_winml() {
 }
 
 step_ui() {
-    # black menus: software rendering for the WPF interface (image processing stays on the GPU)
-    wreg 'HKCU\Software\Microsoft\Avalon.Graphics' /v DisableHWAcceleration /t REG_DWORD /d 1
     # font smoothing (ClearType RGB)
     local k='HKCU\Control Panel\Desktop'
     wreg "$k" /v FontSmoothing /t REG_SZ /d 2
@@ -549,6 +583,175 @@ PY
     wreg "$fk" /v "Segoe UI Semibold (TrueType)" /d seguisb.ttf
     wreg "$fk" /v "Segoe UI Light (TrueType)" /d segoeuil.ttf
     wreg "$fk" /v "Segoe UI Semilight (TrueType)" /d segoeuisl.ttf
+}
+
+step_gpu_ui() {
+    # WPF draws PhotoLab's interface, image included, on one CPU core or on the GPU. The GPU is
+    # several times faster when moving an image at 100 %, but menus are black under Wine
+    # (https://bugs.winehq.org/show_bug.cgi?id=60173): the window Wine creates for Direct3D covers
+    # what WPF draws in its layered windows. In the private Wine's winex11.so, layered windows are
+    # now rendered offscreen, as proposed there. Without that patch: software rendering.
+    # Image processing uses the GPU either way.
+    local gpu=$DXO_UI_GPU key='HKCU\Software\Microsoft\Avalon.Graphics'
+    if [[ "$gpu" == auto ]]; then  # only tested on AMD; same choice of card as in the launcher
+        gpu=1
+        [[ ! -f "${DXO_ICD_DIR:-/usr/share/vulkan/icd.d}/nvidia_icd.json" ]] || gpu=0
+    fi
+    if [[ "$gpu" == 1 && $USE_SYSTEM_WINE -eq 1 ]]; then
+        log "  not with --system-wine (only the private Wine is patched)"
+        gpu=0
+    fi
+    if [[ "$gpu" == 1 ]]; then
+        cat > "$WORK/patch_winex11.py" <<'PY'
+# needs_offscreen_rendering() in winex11.so: return TRUE for windows with WS_EX_LAYERED.
+# The addresses belong to one build, so the whole file must match.
+import hashlib, os, shutil, struct, sys
+so = sys.argv[1]
+d = bytearray(open(so, "rb").read())
+ORIGINAL = "a323c11d67ac19376100f905710731fd8bc835967199883d805376b6e9a0a211"  # WineHQ Staging 11.19, Ubuntu 26.04
+PATCHED = "8b90279c5bd53be030e440a8efbf9d25109230a626e7a86650d432967122d1cc"
+SITE, TRUE, FREE, CALL = 0x248C8, 0x248EA, 0x56BC0, 0xE830  # FREE: padding after the code
+def sha(): return hashlib.sha256(d).hexdigest()
+def rel(op, target, at): return op + struct.pack("<i", target - (at + len(op) + 4))
+if sha() == PATCHED:
+    print("  winex11.so already patched")
+    sys.exit(0)
+if sha() != ORIGINAL:
+    sys.exit("  winex11.so is from another Wine build")
+c = bytes.fromhex("ba0a000000" "48c7c6ecffffff" "4c89e7")  # NtUserGetWindowLongW(hwnd, GWL_EXSTYLE)
+c += rel(b"\xe8", CALL, FREE + len(c))
+c += bytes.fromhex("a900000800")                           # test eax, WS_EX_LAYERED
+c += rel(b"\x0f\x85", TRUE, FREE + len(c))                 # jne: return TRUE
+c += d[SITE:SITE + 5]                                      # the instruction replaced below
+c += rel(b"\xe9", SITE + 5, FREE + len(c))                 # back
+d[FREE:FREE + len(c)] = c
+d[SITE:SITE + 5] = rel(b"\xe9", FREE, SITE)
+if sha() != PATCHED:
+    sys.exit("  unexpected result, winex11.so left alone")
+shutil.copy2(so, so + ".orig")
+open(so + ".new", "wb").write(d)
+shutil.copymode(so, so + ".new")
+os.replace(so + ".new", so)
+print("  winex11.so patched")
+PY
+        python3 -I "$WORK/patch_winex11.py" "$WINE_DIR/lib/wine/x86_64-unix/winex11.so" \
+            || { warn "winex11.so not patched: the interface is drawn on the CPU, or menus would be black"; gpu=0; }
+    fi
+    wreg "$key" /v DisableHWAcceleration /t REG_DWORD /d "$((1 - gpu))"
+    log "  interface drawn on the $([[ $gpu -eq 1 ]] && echo GPU || echo CPU)"
+}
+
+step_tahoma() {
+    # Wine's Tahoma contains bitmap glyphs for 8-13, 15 and 16 px: at 100 % PhotoLab shows them, jagged
+    # and badly spaced. They are removed, so the outlines are used. Any other Tahoma is left alone.
+    local venv="$WORK/venv" dir
+    dir="$(dirname "$(dirname "$(readlink -f "$(command -v wine)")")")/share/wine/fonts"
+    [[ $USE_SYSTEM_WINE -eq 0 ]] || { log "  skipped with --system-wine"; return 0; }
+    [[ -x "$venv/bin/python" ]] || python3 -m venv "$venv"
+    "$venv/bin/pip" -q install "fonttools==$FONTTOOLS_VERSION"
+    cat > "$WORK/tahoma_outlines.py" <<'PY'
+import os, shutil, sys
+from fontTools.ttLib import TTFont
+for name in ("tahoma.ttf", "tahomabd.ttf"):
+    path = os.path.join(sys.argv[1], name)
+    if not os.path.exists(path):
+        print(f"  {name} not present"); continue
+    font = TTFont(path)
+    if "EBDT" not in font:
+        print(f"  {name}: no bitmap glyphs, unchanged"); continue
+    for tag in ("EBDT", "EBLC", "EBSC", "BDF "):
+        if tag in font:
+            del font[tag]
+    if "gasp" in font:  # smooth at every size
+        font["gasp"].gaspRange = {65535: 0x000F}
+        font["gasp"].version = 1
+    shutil.copy2(path, path + ".orig")
+    font.save(path + ".new")
+    os.replace(path + ".new", path)
+    print(f"  {name}: bitmap glyphs removed")
+PY
+    "$venv/bin/python" -I "$WORK/tahoma_outlines.py" "$dir"
+}
+
+step_multimon() {
+    # A maximised window reaches a few pixels onto neighbouring monitors, and WPF then draws the
+    # whole window once per monitor: slow with software rendering. Microsoft's switch limits it.
+    cat > "$LIBDIR/multimon-clipping.py" <<'PY'
+#!/usr/bin/env python3
+"""PhotoLab under Wine: no more stutter in a maximised window with several monitors.
+
+If a maximised window reaches even one pixel onto a neighbouring monitor, WPF draws the WHOLE
+window once per monitor it touches. Microsoft's switch EnableMultiMonitorDisplayClipping=true
+limits the drawing to each monitor:
+https://learn.microsoft.com/dotnet/framework/migration-guide/mitigation-wpf-window-rendering
+
+Usage:  python3 multimon-clipping.py            switch it on
+        python3 multimon-clipping.py --status   only show the state
+        python3 multimon-clipping.py --revert   restore the original
+Run it again after a PhotoLab update (the update replaces the file).
+"""
+import glob, os, re, shutil, sys
+import xml.etree.ElementTree as ET
+
+KEY = "EnableMultiMonitorDisplayClipping"
+ADD = f'<add key="{KEY}" value="true" />'
+prefix = os.environ.get("WINEPREFIX") or os.path.expanduser("~/.wine-dxo")
+found = sorted(glob.glob(os.path.join(glob.escape(prefix), "drive_c/Program Files/DxO/DxO PhotoLab */DxO.PhotoLab.exe.config")))
+if not found:
+    sys.exit(f"DxO.PhotoLab.exe.config not found in {prefix}")
+
+
+def state(raw):
+    for e in ET.fromstring(raw).findall("./appSettings/add"):
+        if e.get("key") == KEY:
+            return e.get("value")
+    return None
+
+
+def patched(text):
+    # blank out comments (same length), so only real elements are found
+    seen = re.sub(r"<!--.*?-->", lambda m: " " * len(m.group()), text, flags=re.S)
+    m = re.search(rf'<add\b[^>]*\bkey\s*=\s*"{KEY}"[^>]*?/?>', seen)
+    if m:
+        return text[:m.start()] + (ADD if m.group().endswith("/>") else ADD[:-3] + ">") + text[m.end():]
+    m = re.search(r"<appSettings\b[^>]*?(/?)>", seen)
+    if m and m.group(1):
+        head = m.group()[:-2].rstrip()
+        return text[:m.start()] + f"{head}>\n    {ADD}\n  </appSettings>" + text[m.end():]
+    if m:
+        return text[:m.end()] + f"\n    {ADD}" + text[m.end():]
+    end = seen.rindex("</configuration>")
+    return text[:end] + f"  <appSettings>\n    {ADD}\n  </appSettings>\n" + text[end:]
+
+
+for path in found:
+    backup = path + ".orig"
+    raw = open(path, "rb").read()
+    print(path)
+    if "--status" in sys.argv:
+        print("  switch:", state(raw) or "not set")
+        continue
+    if "--revert" in sys.argv:
+        if os.path.exists(backup):
+            os.replace(backup, path)
+            print("  original restored")
+        else:
+            print("  no backup, nothing changed")
+        continue
+    if state(raw) == "true":
+        print("  already on")
+        continue
+    enc = "utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig" if raw[:3] == b"\xef\xbb\xbf" else "utf-8"
+    new = patched(raw.decode(enc)).encode(enc)
+    if state(new) != "true":
+        sys.exit("  stopped: unexpected file layout, nothing changed")
+    shutil.copy2(path, backup)
+    tmp = path + ".new"
+    open(tmp, "wb").write(new)
+    os.replace(tmp, path)
+    print("  switched on (backup: DxO.PhotoLab.exe.config.orig)")
+PY
+    python3 -I "$LIBDIR/multimon-clipping.py"
 }
 
 step_patch_bootstrap() {
@@ -933,7 +1136,23 @@ step_user_settings() {
     python3 -I "$LIBDIR/fix-user-config.py" "$PREFIX" "$DXO_LANG"
 }
 
+remove_wine_associations() {
+    # File types Wine registered for this prefix (before winemenubuilder was disabled): they start
+    # the system's Wine, which would convert the prefix to its own version
+    local apps="$HOME/.local/share/applications" f n=0
+    for f in "$apps"/wine-extension-*.desktop "$apps"/wine-protocol-*.desktop; do
+        [[ -f "$f" ]] || continue
+        grep -qF "\"WINEPREFIX=$PREFIX\"" "$f" || continue
+        rm -f "$f"; n=$((n + 1))
+    done
+    if (( n > 0 )); then
+        log "  removed $n file associations made by Wine"
+        update-desktop-database "$apps" 2>/dev/null || true
+    fi
+}
+
 step_launcher() {
+    remove_wine_associations
     install_user_config_fixer
     install_dxcore_patcher
     install_disk_pinner
@@ -941,6 +1160,15 @@ step_launcher() {
     if [[ -f /usr/share/vulkan/icd.d/nvidia_icd.json ]]; then
         # otherwise llvmpipe (software GPU) is seen first and used as the "WARP" device by the AI engine
         vk='export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/nvidia_icd.json'
+    else
+        local gpu icd
+        gpu=$(amd_gpu || true); icd=$(amd_icd || true)
+        [[ -n "$gpu" && -n "$icd" ]] || die "no AMD card or no radeon_icd*.json found (package mesa-vulkan-drivers?)"
+        # only Mesa's AMD driver (hides llvmpipe), and of its devices only this card ("!": hide the
+        # integrated GPU, which uses the same driver)
+        vk="export VK_DRIVER_FILES=$icd
+export MESA_VK_DEVICE_SELECT='${gpu%% *}!'"
+        log "  AMD card ${gpu%% *}, Vulkan driver $icd"
     fi
     [[ $USE_SYSTEM_WINE -eq 0 ]] && winepath_line="export PATH=\"$WINE_DIR/bin:\$PATH\""
     name=$(basename "$(appdir)")
@@ -952,6 +1180,14 @@ $winepath_line
 export WINEPREFIX="$PREFIX"
 export WINEDEBUG=-all DXVK_LOG_LEVEL=none VKD3D_DEBUG=none
 $vk
+# Wine must not register file types: a double-click would open this prefix with the system's Wine
+export WINEDLLOVERRIDES="winemenubuilder.exe=d\${WINEDLLOVERRIDES:+;\$WINEDLLOVERRIDES}"
+# Is Wine already running in this prefix? Only its own wineserver counts, not one of a Proton game
+# (Wine names a wineserver's working directory after the prefix's device and inode).
+COLD=1; SERVER="\$(printf 'server-%x-%x' \$(stat -Lc '%d %i' "\$WINEPREFIX"))"
+for P in \$(pgrep -u "\$(id -u)" -x wineserver); do
+    case "\$(readlink "/proc/\$P/cwd")" in */"\$SERVER") COLD= ;; esac
+done
 # Kerberos: with a valid ticket, Wine's Kerberos -> NTLM negotiation fails
 # (SEC_E_BUFFER_TOO_SMALL) and export hangs. Empty cache: NTLM directly.
 export KRB5CCNAME="FILE:$PREFIX/.no-kerberos-ccache"
@@ -972,7 +1208,16 @@ if [ -f "\$SRC" ] && [ "\$(sha256sum < "\$SRC")" != "\$(cat "$LIBDIR/dxcore.src.
     fi
 fi
 # Several disks: make Wine report the one C: is on, or PhotoLab's licence ID can change.
-if [ -z "\$DXO_SKIP_DISK_CHECK" ] && ! MSG="\$(python3 -I "$LIBDIR/pin-disk.py" "\$WINEPREFIX" 2>&1)"; then
+disk_ok() { [ -n "\$DXO_SKIP_DISK_CHECK" ] || MSG="\$(python3 -I "$LIBDIR/pin-disk.py" "\$WINEPREFIX" 2>&1)"; }
+disk_ok; OK=\$?
+# Wine's drive service can die while its session stays open (Edge's updater keeps it open after
+# PhotoLab is closed). Wine then reports WINEHDISK until the session is restarted. Only do that
+# if nothing of PhotoLab is running.
+if [ "\$OK" != 0 ] && [ -z "\$COLD" ] && ! pgrep -u "\$(id -u)" -f 'DxO.*\.exe' >/dev/null; then
+    wineserver -k; timeout 20 wineserver -w; COLD=1
+    disk_ok; OK=\$?
+fi
+if [ "\$OK" != 0 ]; then
     MSG="PhotoLab was not started, because it would ask to be activated again.
 
 \$MSG
@@ -982,6 +1227,10 @@ Try again, or start it anyway with: DXO_SKIP_DISK_CHECK=1 dxo-photolab"
     zenity --error --no-markup --width=520 --title="DxO PhotoLab" --text="\$MSG" 2>/dev/null \\
         || notify-send -u critical "DxO PhotoLab" "\$MSG" 2>/dev/null || true
     exit 1
+fi
+# Cold start: let Wine's drive service come up first, or the folder list stays empty.
+if [ -n "\$COLD" ]; then
+    wineserver -p60; wine cmd /c "dir C:\\ & dir Z:\\ " >/dev/null 2>&1; sleep "\${DXO_WARMUP:-10}"
 fi
 cd "\$APP" && exec wine DxO.PhotoLab.exe "\$@"
 EOF
@@ -1052,6 +1301,9 @@ run_step dxvk-vkd3d      step_dxvk_vkd3d
 run_step gpu-dxcore      step_gpu_dxcore
 run_step winml           step_winml
 run_step ui              step_ui
+run_step gpu-ui          step_gpu_ui
+run_step tahoma          step_tahoma
+run_step multimon        step_multimon
 run_step patch-bootstrap step_patch_bootstrap
 run_step patch-codepack  step_patch_codepack
 run_step patch-dpi       step_patch_dpi
